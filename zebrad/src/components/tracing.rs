@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 mod component;
 mod endpoint;
 mod format;
+mod journal;
 
 #[cfg(feature = "flamegraph")]
 mod flame;
