@@ -1341,7 +1341,7 @@ where
                     )
             }
 
-            (AwaitingRequest, MempoolTransactionIds) => {
+            (AwaitingRequest, MempoolTransactionIds | MempoolTransactionIdsFrom(_)) => {
                 self
                     .peer_tx
                     .send_authorized(Message::Mempool, authorized)
