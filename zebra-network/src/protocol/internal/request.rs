@@ -291,6 +291,15 @@ pub enum Request {
     /// Returns [`Response::Nil`](super::Response::Nil).
     #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
     PollPeerSet,
+
+    /// [`Request::MempoolTransactionIds`] of one named peer: the peer set routes it to that peer
+    /// alone, so the listing is attributable (a quorum over peers' mempools counts each peer).
+    ///
+    /// # Returns
+    ///
+    /// Returns [`Response::TransactionIds`](super::Response::TransactionIds), or
+    /// [`PeerError::NoReadyPeers`](crate::PeerError::NoReadyPeers) while that peer is not ready.
+    MempoolTransactionIdsFrom(PeerSocketAddr),
 }
 
 impl fmt::Display for Request {
@@ -329,6 +338,9 @@ impl fmt::Display for Request {
             Request::AdvertiseBlockToAll(_) => "AdvertiseBlockToAll".to_string(),
             Request::MempoolTransactionIds => "MempoolTransactionIds".to_string(),
             Request::PollPeerSet => "PollPeerSet".to_string(),
+            Request::MempoolTransactionIdsFrom(peer) => {
+                format!("MempoolTransactionIdsFrom({peer})")
+            }
         })
     }
 }
@@ -355,7 +367,9 @@ impl Request {
             Request::AdvertiseTransactionIds(_, _) => "AdvertiseTransactionIds",
 
             Request::AdvertiseBlock(_, _) | Request::AdvertiseBlockToAll(_) => "AdvertiseBlock",
-            Request::MempoolTransactionIds => "MempoolTransactionIds",
+            Request::MempoolTransactionIds | Request::MempoolTransactionIdsFrom(_) => {
+                "MempoolTransactionIds"
+            }
             Request::PollPeerSet => "PollPeerSet",
         }
     }
