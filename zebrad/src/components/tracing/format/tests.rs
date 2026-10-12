@@ -248,6 +248,41 @@ fn text_format_is_unchanged() {
     );
 }
 
+#[test]
+fn journal_format_starts_each_line_with_its_syslog_priority_and_no_timestamp() {
+    let output = Output::default();
+    let writer = output.clone();
+    let (event_format, field_format) = EventFormat::journal();
+    let layer = fmt::layer()
+        .fmt_fields(field_format)
+        .event_format(event_format)
+        .with_ansi(false)
+        .with_writer(move || writer.clone());
+
+    tracing::subscriber::with_default(Registry::default().with(layer), || {
+        let _span = info_span!("request", method = "getinfo").entered();
+        tracing::error!("e");
+        warn!("w");
+        info!(height = 1, "done");
+        tracing::debug!("d");
+        tracing::trace!("t");
+    });
+
+    let output =
+        String::from_utf8(output.0.lock().expect("not poisoned").clone()).expect("logs are UTF-8");
+    let context = format!("request{{method=\"getinfo\"}}: {}:", module_path!());
+    assert_eq!(
+        output.lines().collect::<Vec<_>>(),
+        [
+            format!("<3>ERROR {context} e"),
+            format!("<4> WARN {context} w"),
+            format!("<6> INFO {context} done height=1"),
+            format!("<7>DEBUG {context} d"),
+            format!("<7>TRACE {context} t"),
+        ]
+    );
+}
+
 #[cfg(feature = "opentelemetry")]
 #[test]
 fn json_line_has_ids_of_its_own_sampled_trace() {
