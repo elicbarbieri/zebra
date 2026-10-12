@@ -69,11 +69,22 @@ pub enum EventFormat {
     /// Human-readable text.
     Text(Format<Full, SystemTime>),
 
+    /// Text for a journald stream: no timestamp, `<N>` syslog priority prefix
+    Journal(Format<Full, ()>),
+
     /// One JSON object per line.
     Json,
 }
 
 impl EventFormat {
+    /// Text format for stdout under systemd-journald (see [`super::journal`])
+    pub fn journal() -> (Self, FieldFormat) {
+        (
+            Self::Journal(format::format().without_time()),
+            FieldFormat::Text,
+        )
+    }
+
     /// Returns the event format and its matching field format.
     pub fn new(format: super::LogFormat) -> (Self, FieldFormat) {
         match format {
@@ -145,6 +156,11 @@ where
     ) -> fmt::Result {
         match self {
             Self::Text(format) => format.format_event(ctx, writer, event),
+            Self::Journal(format) => {
+                let priority = super::journal::syslog_priority(event.metadata().level());
+                write!(writer, "<{priority}>")?;
+                format.format_event(ctx, writer, event)
+            }
             Self::Json => {
                 thread_local! {
                     static LINE: RefCell<String> = const { RefCell::new(String::new()) };

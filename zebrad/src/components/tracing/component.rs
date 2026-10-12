@@ -135,7 +135,14 @@ impl Tracing {
             .buffered_lines_limit(config.buffer_limit.max(100))
             .finish(writer);
 
-        let (event_format, field_format) = super::format::EventFormat::new(config.log_format);
+        let text_logs_to_journal = config.log_format == LogFormat::Text
+            && config.log_file.is_none()
+            && super::journal::stdout_is_journal();
+        let (event_format, field_format) = if text_logs_to_journal {
+            super::format::EventFormat::journal()
+        } else {
+            super::format::EventFormat::new(config.log_format)
+        };
         let logger = fmt::layer()
             .fmt_fields(field_format)
             .event_format(event_format)
