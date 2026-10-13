@@ -304,7 +304,20 @@ impl Storage {
         }
     }
 
+    /// Maximum allowed size of OP_RETURN scripts, in bytes ([`Self::standard`]'s limit)
+    pub(crate) fn max_datacarrier_bytes(&self) -> u32 {
+        self.max_datacarrier_bytes
+    }
+
     /// Check and reject non-standard transaction.
+    fn reject_if_non_standard_tx(&mut self, tx: &VerifiedUnminedTx) -> Result<(), MempoolError> {
+        match Self::standard(tx, self.max_datacarrier_bytes) {
+            Ok(()) => Ok(()),
+            Err(rejection_error) => self.reject_non_standard(tx, rejection_error),
+        }
+    }
+
+    /// The first standard-transaction rule `tx` breaks (nothing cached: [`Self::insert`] caches)
     ///
     /// Zcashd defines non-consensus standard transaction checks in
     /// <https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L58-L135>
@@ -315,7 +328,10 @@ impl Storage {
     /// Currently, we implement: per-transaction sigops limit, standard input script checks,
     /// input scriptSig size/push-only checks, standard output script checks (including OP_RETURN
     /// limits), and dust checks.
-    fn reject_if_non_standard_tx(&mut self, tx: &VerifiedUnminedTx) -> Result<(), MempoolError> {
+    pub(crate) fn standard(
+        tx: &VerifiedUnminedTx,
+        max_datacarrier_bytes: u32,
+    ) -> Result<(), NonStandardTransactionError> {
         use zcash_script::script::{self, Evaluable as _};
 
         let transaction = tx.transaction.transaction.as_ref();
@@ -329,15 +345,13 @@ impl Storage {
 
             // Rule: scriptSig size must be within the standard limit.
             if unlock_script.as_raw_bytes().len() > policy::MAX_STANDARD_SCRIPTSIG_SIZE {
-                return self
-                    .reject_non_standard(tx, NonStandardTransactionError::ScriptSigTooLarge);
+                return Err(NonStandardTransactionError::ScriptSigTooLarge);
             }
 
             let code = script::Code(unlock_script.as_raw_bytes().to_vec());
             // Rule: scriptSig must be push-only.
             if !code.is_push_only() {
-                return self
-                    .reject_non_standard(tx, NonStandardTransactionError::ScriptSigNotPushOnly);
+                return Err(NonStandardTransactionError::ScriptSigNotPushOnly);
             }
         }
 
@@ -349,15 +363,13 @@ impl Storage {
                     spent_outputs = spent_outputs.len(),
                     "spent_outputs length mismatch, rejecting as non-standard"
                 );
-                return self
-                    .reject_non_standard(tx, NonStandardTransactionError::NonStandardInputs);
+                return Err(NonStandardTransactionError::NonStandardInputs);
             }
 
             // Rule: all transparent inputs must pass `AreInputsStandard()` checks:
             // https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L137
             if !policy::are_inputs_standard(transaction, spent_outputs) {
-                return self
-                    .reject_non_standard(tx, NonStandardTransactionError::NonStandardInputs);
+                return Err(NonStandardTransactionError::NonStandardInputs);
             }
 
             // Rule: per-transaction sigops (legacy + P2SH) must not exceed the limit.
@@ -365,23 +377,17 @@ impl Storage {
             // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1819
             let total_sigops = tx.block_sigop_count();
             if total_sigops > policy::MAX_STANDARD_TX_SIGOPS {
-                return self.reject_non_standard(tx, NonStandardTransactionError::TooManySigops);
+                return Err(NonStandardTransactionError::TooManySigops);
             }
         } else {
             // No spent outputs available (e.g. shielded-only transaction).
             // Only check legacy sigops.
             if tx.legacy_sigop_count > policy::MAX_STANDARD_TX_SIGOPS {
-                return self.reject_non_standard(tx, NonStandardTransactionError::TooManySigops);
+                return Err(NonStandardTransactionError::TooManySigops);
             }
         }
 
-        if let Err(rejection_error) =
-            check_standard_outputs(transaction, self.max_datacarrier_bytes)
-        {
-            return self.reject_non_standard(tx, rejection_error);
-        }
-
-        Ok(())
+        check_standard_outputs(transaction, max_datacarrier_bytes)
     }
 
     /// Rejects a transaction as non-standard, caches the rejection, and returns the mempool error.
@@ -945,6 +951,11 @@ impl Storage {
         }
 
         unmined_tx_ids
+    }
+
+    /// `tx` spends an outpoint or reveals a nullifier a mempool transaction already does
+    pub(crate) fn has_spend_conflicts(&self, tx: &UnminedTx) -> bool {
+        self.verified.has_spend_conflicts(tx)
     }
 
     /// Check if transaction should be downloaded and/or verified.
