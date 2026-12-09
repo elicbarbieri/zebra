@@ -227,9 +227,8 @@ impl NoteCommitmentTree {
                 remaining => remaining,
             };
             let (batch, after) = rest.split_at(to_boundary.min(rest.len()));
-            let appended = self
-                .inner
-                .append_batch(batch.iter().map(sapling_crypto::Node::from_cmu).collect());
+            let leaves: Vec<_> = batch.iter().map(sapling_crypto::Node::from_cmu).collect();
+            let appended = self.inner.append_batch(&leaves);
             self.invalidate_cached_root();
             if !appended {
                 return Err(NoteCommitmentTreeError::FullTree);

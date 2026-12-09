@@ -209,9 +209,8 @@ impl NoteCommitmentTree {
                 remaining => remaining,
             };
             let (batch, after) = rest.split_at(to_boundary.min(rest.len()));
-            let appended = self
-                .inner
-                .append_batch(batch.iter().map(MerkleHashOrchard::from_cmx).collect());
+            let leaves: Vec<_> = batch.iter().map(MerkleHashOrchard::from_cmx).collect();
+            let appended = self.inner.append_batch(&leaves);
             self.invalidate_cached_root();
             if !appended {
                 return Err(NoteCommitmentTreeError::FullTree);
