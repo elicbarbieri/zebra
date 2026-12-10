@@ -1151,6 +1151,15 @@ impl TryFrom<&Transaction> for AuthDigest {
     }
 }
 
+impl TryFrom<zp_tx::CompressedTransaction> for Transaction {
+    type Error = SerializationError;
+
+    /// Runs the parse-time checks, as deserializing the same encoding does.
+    fn try_from(transaction: zp_tx::CompressedTransaction) -> Result<Self, Self::Error> {
+        check(transaction)
+    }
+}
+
 impl crate::serialization::ZcashSerialize for Transaction {
     fn zcash_serialize<W: std::io::Write>(&self, writer: W) -> Result<(), std::io::Error> {
         self.0.write(writer)

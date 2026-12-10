@@ -2696,6 +2696,11 @@ fn byte_views_match_the_decompressed_transaction() {
             Ok(tx.clone()),
             "{name}"
         );
+        assert_eq!(
+            Transaction::try_from(tx.compressed().clone()).map_err(|error| error.to_string()),
+            Ok(tx.clone()),
+            "{name}"
+        );
         assert_eq!(tx.hash().0, *typed.txid().as_ref(), "{name}");
 
         let transparent = typed.transparent_bundle();
