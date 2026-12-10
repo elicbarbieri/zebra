@@ -11,6 +11,7 @@ use std::{
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use bytes::{BufMut, BytesMut};
 use chrono::{TimeZone, Utc};
+use rayon::prelude::*;
 use tokio_util::codec::{Decoder, Encoder};
 
 use zebra_chain::{
@@ -81,6 +82,8 @@ pub struct Builder {
     version: Version,
     /// The maximum allowable message length.
     max_len: usize,
+    /// Point rules skipped for blocks at or below (pinned by checkpoint hash), `None` = check all
+    max_checkpoint_height: Option<block::Height>,
 }
 
 impl Codec {
@@ -90,6 +93,7 @@ impl Codec {
             network: Network::Mainnet,
             version: constants::CURRENT_NETWORK_PROTOCOL_VERSION,
             max_len: MAX_HANDSHAKE_BODY_LEN,
+            max_checkpoint_height: None,
         }
     }
 
@@ -139,6 +143,12 @@ impl Builder {
         self
     }
 
+    /// Configure the codec to skip point rules for `block`s at or below `height`.
+    pub fn with_max_checkpoint_height(mut self, height: Option<block::Height>) -> Self {
+        self.max_checkpoint_height = height;
+        self
+    }
+
     /// Configure the codec for the given [`Version`].
     #[allow(dead_code)]
     pub fn for_version(mut self, version: Version) -> Self {
@@ -152,6 +162,28 @@ impl Builder {
         self.max_len = len;
         self
     }
+}
+
+/// Point rules for `block`, unless pinned by a checkpoint hash
+///
+/// - Every point in the txid (ZIP 244 effecting data, v4 whole tx) → pinned by block hash
+/// - No coinbase height = checked (router sends it to the semantic verifier)
+fn check_block_points(
+    block: &Block,
+    max_checkpoint_height: Option<block::Height>,
+) -> Result<(), Error> {
+    let checkpointed = block
+        .coinbase_height()
+        .zip(max_checkpoint_height)
+        .is_some_and(|(height, max)| height <= max);
+    if checkpointed {
+        return Ok(());
+    }
+
+    block
+        .transactions
+        .par_iter()
+        .try_for_each(|tx| tx.decompress().map(drop).map_err(Error::from))
 }
 
 // ======== Encoding =========
@@ -815,6 +847,9 @@ impl Codec {
 
     /// Decodes the block at the reader's position as a job in the Rayon thread pool, parsing and
     /// hashing a large block's transactions in parallel, and moves the reader past the block.
+    ///
+    /// - Point rules checked above `max_checkpoint_height` (bad point = codec error = disconnect)
+    /// - Block stays compressed (verifier decompresses again)
     #[allow(clippy::unwrap_in_result)]
     fn read_block(&self, body_reader: &mut Cursor<&BytesMut>) -> Result<Message, Error> {
         let decode_start = Instant::now();
@@ -825,6 +860,7 @@ impl Codec {
         let mut unread = &body[position..];
         let mut result = None;
         let mut wait = Duration::ZERO;
+        let max_checkpoint_height = self.builder.max_checkpoint_height;
 
         // Correctness: decoding is CPU-intensive, so it runs as a job in the Rayon pool. The
         // other blocks wait as message bytes, however many connections receive one.
@@ -844,7 +880,12 @@ impl Codec {
             rayon::in_place_scope_fifo(|s| {
                 s.spawn_fifo(|_s| {
                     wait = wait_start.elapsed();
-                    result = Some(Block::zcash_deserialize_parallel(&mut unread))
+                    result = Some(Block::zcash_deserialize_parallel(&mut unread).and_then(
+                        |block| {
+                            check_block_points(&block, max_checkpoint_height)?;
+                            Ok(block)
+                        },
+                    ))
                 })
             })
         });
@@ -926,8 +967,10 @@ impl Codec {
     }
 
     fn read_tx<R: Read + std::marker::Send>(&self, reader: R) -> Result<Message, Error> {
-        let result = Self::deserialize_spawning::<Transaction, _>(reader);
-        Ok(Message::Tx(Arc::new(result?).into()))
+        let transaction = Self::deserialize_spawning::<Transaction, _>(reader)?;
+        // Point rules checked here: bad point = codec error = disconnect
+        transaction.decompress()?;
+        Ok(Message::Tx(Arc::new(transaction).into()))
     }
 
     fn read_mempool<R: Read>(&self, mut _reader: R) -> Result<Message, Error> {

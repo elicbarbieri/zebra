@@ -25,6 +25,7 @@ use tower::{discover::Change, layer::Layer, Service, ServiceExt};
 use tracing::Instrument;
 
 use zebra_chain::{
+    block,
     chain_tip::ChainTip,
     diagnostic::task::{CheckForPanics, WaitForPanics},
     parameters::Network,
@@ -142,6 +143,7 @@ where
         user_agent,
         advertised_services,
         Vec::new(),
+        None,
     )
     .await
 }
@@ -153,6 +155,9 @@ where
 /// inventory broadcasts, and one inbound connection slot is reserved for them.
 /// This is used by zcashd-compat mode, where a zcashd wallet sidecar makes a
 /// single P2P connection to this node and must reliably learn about new blocks.
+///
+/// - Blocks at or below `max_checkpoint_height` skip codec point rules (pinned by checkpoint hash)
+/// - `None` = every block checked, like [`init`]
 pub async fn init_with_block_gossip_peer_ips<S, C>(
     config: Config,
     inbound_service: S,
@@ -160,6 +165,7 @@ pub async fn init_with_block_gossip_peer_ips<S, C>(
     user_agent: String,
     advertised_services: PeerServices,
     block_gossip_peer_ips: Vec<IpAddr>,
+    max_checkpoint_height: Option<block::Height>,
 ) -> (
     NetworkService,
     Arc<std::sync::Mutex<AddressBook>>,
@@ -225,6 +231,7 @@ where
             .with_user_agent(user_agent)
             .with_latest_chain_tip(latest_chain_tip.clone())
             .want_transactions(true)
+            .with_max_checkpoint_height(max_checkpoint_height)
             .finish()
             .expect("configured all required parameters");
         (

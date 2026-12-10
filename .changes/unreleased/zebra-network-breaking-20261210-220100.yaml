@@ -1,0 +1,4 @@
+project: zebra-network
+kind: breaking
+body: Added a `max_checkpoint_height` argument to `init_with_block_gossip_peer_ips`. The codec rejects `tx` messages, and `block` messages above that height, whose transactions have invalid point encodings.
+time: 2026-12-10T22:01:00.000000000Z

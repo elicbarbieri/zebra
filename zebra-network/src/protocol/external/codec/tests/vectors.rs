@@ -400,6 +400,104 @@ fn max_msg_size_round_trip() {
     });
 }
 
+/// Bad point = decode error for a `tx` message, and for a `block` message above
+/// `max_checkpoint_height` (checkpoint verifier pins the others by hash)
+#[test]
+fn bad_point_is_a_decode_error_in_tx_and_in_block_above_checkpoints() {
+    use tokio_util::codec::{FramedRead, FramedWrite};
+    use zebra_chain::{block::Height, parameters::Network};
+
+    let _init_guard = zebra_test::init();
+
+    let block = Network::Mainnet
+        .block_parsed_iter()
+        .find(|block| {
+            block
+                .transactions
+                .iter()
+                .any(|tx| tx.sapling_outputs().next().is_some())
+        })
+        .expect("test vectors have a block with a Sapling output");
+    let height = block
+        .coinbase_height()
+        .expect("test vector blocks have a coinbase height");
+    let tx = block
+        .transactions
+        .iter()
+        .find(|tx| tx.sapling_outputs().next().is_some())
+        .expect("found above")
+        .clone();
+    let cv = *tx.sapling_outputs().next().expect("found above").cv;
+
+    let encode = |message: Message| {
+        zebra_test::MULTI_THREADED_RUNTIME.block_on(async {
+            let mut bytes = Vec::new();
+            FramedWrite::new(
+                &mut bytes,
+                Codec::builder()
+                    .with_max_body_len(MAX_PROTOCOL_MESSAGE_LEN)
+                    .finish(),
+            )
+            .send(message)
+            .await
+            .expect("valid message encodes");
+            bytes
+        })
+    };
+    // 0xff.. is no canonical Jubjub encoding; checksum recomputed so only the point is bad
+    let with_bad_point = |good: &[u8]| {
+        let mut bad = good.to_vec();
+        let at = bad
+            .windows(32)
+            .position(|window| window == cv)
+            .expect("output cv in the message");
+        bad[at..at + 32].copy_from_slice(&[0xff; 32]);
+        let checksum = sha256d::Checksum::from(&bad[HEADER_LEN..]);
+        bad[HEADER_LEN - 4..HEADER_LEN].copy_from_slice(&checksum.0);
+        bad
+    };
+    let decode = |bytes: &[u8], max_checkpoint_height: Option<Height>| {
+        zebra_test::MULTI_THREADED_RUNTIME.block_on(async {
+            FramedRead::new(
+                Cursor::new(bytes),
+                Codec::builder()
+                    .with_max_body_len(MAX_PROTOCOL_MESSAGE_LEN)
+                    .with_max_checkpoint_height(max_checkpoint_height)
+                    .finish(),
+            )
+            .next()
+            .await
+            .expect("a frame")
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+    };
+    let bad_point = Err(Error::Parse("invalid point encoding").to_string());
+
+    let good_tx = encode(Message::Tx(tx.into()));
+    let bad_tx = with_bad_point(&good_tx);
+    let good_block = encode(Message::Block(block.into()));
+    let bad_block = with_bad_point(&good_block);
+
+    // Transactions have no checkpoint: checked whatever the height.
+    for (max_checkpoint_height, bad_block_result) in [
+        (None, bad_point.clone()),
+        (Some(Height(height.0 - 1)), bad_point.clone()),
+        (Some(height), Ok(())),
+    ] {
+        assert_eq!(
+            (
+                decode(&good_tx, max_checkpoint_height),
+                decode(&bad_tx, max_checkpoint_height),
+                decode(&good_block, max_checkpoint_height),
+                decode(&bad_block, max_checkpoint_height),
+            ),
+            (Ok(()), bad_point.clone(), Ok(()), bad_block_result),
+            "block {height:?}, max_checkpoint_height {max_checkpoint_height:?}",
+        );
+    }
+}
+
 /// Check that the version test vector deserializes correctly without the relay byte
 #[test]
 fn version_message_omitted_relay() {
