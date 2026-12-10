@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Changed
+body: Updated `zcash_script` to 0.7.0-pre.0, `zcash_primitives` and `zcash_proofs` to 0.32.0-pre.0, `zcash_transparent` to 0.13.0-pre.0, `zcash_keys` to 0.18.0-pre.0, `zcash_address` to 0.15.0-pre.0 and `zcash_protocol` to 0.12.0-pre.0, patched to a librustzcash revision that adds `CompressedTransaction`. V7 signature hashes come from `V7SighashData`, and a Unified Address with a post-quantum P2SH receiver is rejected as unsupported.
+time: 2026-12-10T18:00:00.000000000Z

@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: Changed
+body: The miner address and the coinbase builder use only the legacy transparent receiver of a Unified Address, because `UnifiedAddress::transparent` in `zcash_keys` 0.18.0-pre.0 can also return a post-quantum P2SH receiver.
+time: 2026-12-10T18:00:00.000000000Z
