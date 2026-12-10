@@ -1,0 +1,4 @@
+project: zebra-consensus
+kind: breaking
+body: Added `TransactionError::InvalidPointEncoding`. `check_block_context_rules`, `check_common_consensus_rules` and `check_structure_and_network_rules` take the decompressed transaction as an `Option`, and `verify_sprout_shielded_data` takes the typed Sprout bundle.
+time: 2026-12-10T22:02:00.000000000Z

@@ -67,7 +67,7 @@ pub fn subsidy_is_valid(
         .and_then(|coinbase| coinbase.coinbase_bundle())
     {
         stated_subsidy_and_lockbox_deposits_are_valid(
-            coinbase,
+            &coinbase,
             height,
             net,
             expected_block_subsidy,
@@ -330,8 +330,8 @@ pub fn miner_fees_are_valid(
     // leave the miner 2.
     if coinbase_tx.coinbase_bundle().is_some() {
         let stated_fees = coinbase_tx
-            .value_pool_deltas()
-            .value_delta(BundleType::FEE)
+            .v7_value_pool_deltas()
+            .and_then(|deltas| deltas.value_delta(BundleType::FEE))
             .map_or(0, i64::from);
 
         if stated_fees != block_miner_fees.zatoshis() {

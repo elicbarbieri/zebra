@@ -18,7 +18,6 @@ use zcash_script::{
     script::{self, Evaluable as _},
     Opcode,
 };
-use zcash_transparent::bundle as zp_transparent;
 use zebra_chain::{
     parameters::{ConsensusBranchId, NetworkUpgrade},
     serialization::{sha256d, CompactSizeMessage, ZcashSerialize},
@@ -100,8 +99,29 @@ impl CachedFfiTransaction {
         all_previous_outputs: Arc<Vec<transparent::Output>>,
         nu: NetworkUpgrade,
     ) -> Result<Self, Error> {
-        let sighasher = SigHasher::new(&transaction, nu, all_previous_outputs.clone())?;
-        // `SigHasher::new` has already rejected network upgrades without a consensus branch ID.
+        let decompressed = transaction.decompress()?;
+        Self::from_decompressed(transaction, decompressed, all_previous_outputs, nu)
+    }
+
+    /// [`Self::new`], for a `transaction` that the caller already `decompressed`.
+    ///
+    /// # Panics
+    ///
+    /// If `decompressed` is not the decompression of `transaction`.
+    pub fn from_decompressed(
+        transaction: Arc<zebra_chain::transaction::Transaction>,
+        decompressed: zcash_primitives::transaction::Transaction,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        nu: NetworkUpgrade,
+    ) -> Result<Self, Error> {
+        assert_eq!(
+            decompressed.txid(),
+            transaction.compressed().txid(),
+            "decompressed transaction must come from the compressed one"
+        );
+        let sighasher =
+            SigHasher::from_decompressed(decompressed, nu, all_previous_outputs.clone())?;
+        // `SigHasher` has already rejected network upgrades without a consensus branch ID.
         let branch_id = nu
             .branch_id()
             .ok_or(zebra_chain::Error::InvalidConsensusBranchId)?;
@@ -114,9 +134,10 @@ impl CachedFfiTransaction {
 
         // `is_valid` rejects every input of a coinbase transaction, or of a transaction whose
         // spent outputs don't match its inputs, so there is no success to commit to.
+        let input_count = cached.transaction.transparent_inputs().len();
         if !cached.transaction.is_coinbase()
-            && !cached.vin().is_empty()
-            && cached.all_previous_outputs.len() == cached.vin().len()
+            && input_count > 0
+            && cached.all_previous_outputs.len() == input_count
         {
             let mut digest = sha256d::Writer::default();
             if cached.write_context(branch_id, &mut digest).is_ok() {
@@ -125,26 +146,6 @@ impl CachedFfiTransaction {
         }
 
         Ok(cached)
-    }
-
-    /// Returns the transparent inputs of this transaction, borrowed from the underlying
-    /// `zcash_primitives` transaction.
-    fn vin(&self) -> &[zp_transparent::TxIn<zp_transparent::Authorized>] {
-        self.transaction
-            .transparent_bundle()
-            .map(|bundle| bundle.vin())
-            .unwrap_or_default()
-    }
-
-    /// Returns the number of transparent outputs of this transaction, read from the underlying
-    /// `zcash_primitives` transaction.
-    ///
-    /// `Transaction::outputs()` rebuilds and converts the whole output vector, which is far too
-    /// expensive for the per-signature-check sighash callback.
-    fn vout_len(&self) -> usize {
-        self.transaction
-            .transparent_bundle()
-            .map_or(0, |bundle| bundle.vout().len())
     }
 
     /// Returns the outputs from previous transactions that match each input in the transaction
@@ -229,7 +230,9 @@ impl CachedFfiTransaction {
         let previous_output = self
             .all_previous_outputs
             .get(input_index)
-            .filter(|_| self.all_previous_outputs.len() == self.vin().len())
+            .filter(|_| {
+                self.all_previous_outputs.len() == self.transaction.transparent_inputs().len()
+            })
             .ok_or(Error::TxIndex)?
             .clone();
 
@@ -242,17 +245,21 @@ impl CachedFfiTransaction {
         let flags = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
 
         let lock_time = self.transaction.raw_lock_time();
-        let txin = self.vin().get(input_index).ok_or(Error::TxIndex)?;
-        let is_final = txin.sequence() == u32::MAX;
+        let txin = self
+            .transaction
+            .transparent_inputs()
+            .nth(input_index)
+            .ok_or(Error::TxIndex)?;
+        let is_final = txin.sequence == u32::MAX;
 
-        if *txin.prevout() == zp_transparent::OutPoint::NULL {
+        if txin.has_null_prevout() {
             Err(Error::TxCoinbase)?;
         }
 
-        let signature_script: &[u8] = &txin.script_sig().0 .0;
+        let script = script::Raw::from_raw_parts(txin.script_sig.to_vec(), script_pub_key.to_vec());
 
-        let script =
-            script::Raw::from_raw_parts(signature_script.to_vec(), script_pub_key.to_vec());
+        // Outside the sighash callback, which runs once per signature check.
+        let output_count = self.transaction.transparent_output_count();
 
         // `Transaction::version` is also 7 for a pre-Overwinter transaction whose header says
         // 7, which is not a V7 transaction.
@@ -279,7 +286,7 @@ impl CachedFfiTransaction {
                 // `CheckSig` catches the exception to fail the script.
                 if self.transaction.version() >= 5
                     && hash_type.signed_outputs() == zcash_script::signature::SignedOutputs::Single
-                    && input_index >= self.vout_len()
+                    && input_index >= output_count
                 {
                     return None;
                 }

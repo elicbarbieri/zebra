@@ -162,6 +162,7 @@ fn spend(
     shield: bool,
 ) -> Arc<Transaction> {
     let (keys, public_key) = secret_key();
+    let coinbase = coinbase.decompress().unwrap();
     let output = coinbase.transparent_bundle().unwrap().vout()[0].clone();
     let fee = Zatoshis::from_nonnegative_i64(fee).unwrap();
     let value = (output.value() - fee).unwrap();
@@ -181,7 +182,11 @@ fn spend(
         .propose_version::<Infallible>(TxVersion::V7)
         .unwrap();
     builder
-        .add_transparent_p2pkh_input(public_key, OutPoint::new(coinbase.hash().0, 0), output)
+        .add_transparent_p2pkh_input(
+            public_key,
+            OutPoint::new(*coinbase.txid().as_ref(), 0),
+            output,
+        )
         .unwrap();
     if shield {
         let key = orchard::keys::SpendingKey::from_bytes([1; 32]).unwrap();
@@ -215,7 +220,7 @@ fn spend(
 /// Returns `block` with one bit of the Ironwood binding signature of its coinbase flipped.
 fn broken_signature(block: &Block) -> Arc<Block> {
     let bundle = block.transactions[0].ironwood_bundle().unwrap();
-    let signature = <[u8; 64]>::from(bundle.authorization().binding_signature());
+    let signature = *bundle.binding_sig();
     let mut bytes = block.zcash_serialize_to_vec().unwrap();
     let position = bytes
         .windows(signature.len())

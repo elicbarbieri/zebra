@@ -1,0 +1,4 @@
+project: zebra-script
+kind: breaking
+body: Removed `CachedFfiTransaction::vin` and `vout_len` in favour of `Transaction::transparent_inputs` and `transparent_output_count`, and added `CachedFfiTransaction::from_decompressed`.
+time: 2026-12-10T22:03:00.000000000Z

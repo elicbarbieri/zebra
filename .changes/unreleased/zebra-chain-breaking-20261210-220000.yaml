@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: breaking
+body: `transaction::Transaction` is a newtype over `zcash_primitives::transaction::CompressedTransaction` and no longer dereferences to `TransactionData`. Parsing does no curve arithmetic; `Transaction::decompress` checks the point encodings and returns the typed transaction, failing with the new `Error::InvalidPointEncoding`. `sapling_bundle`, `orchard_bundle`, `ironwood_bundle` and `sprout_bundle` return byte views (`SaplingBundle`, `OrchardBundle`, `SproutBundleBytes`), `value_pool_deltas` became `v7_value_pool_deltas`, and `transparent_inputs` and `transparent_output_count` were added. `decrypts_successfully` takes the decompressed transaction.
+time: 2026-12-10T22:00:00.000000000Z

@@ -51,7 +51,10 @@ fn zip248_valid_vectors() {
         );
         // The vectors predate the ZIP 219 rules, which `zcash_primitives` checks for every V7
         // transaction, so the two that pay into the Sapling pool break them.
-        let rules = tx.check_v7_consensus_rules();
+        let rules = tx
+            .decompress()
+            .expect("the vectors have valid points")
+            .check_v7_consensus_rules();
         let rules_ok = match name {
             "sapling_shield_0spend_1out" => matches!(
                 rules,
@@ -136,7 +139,10 @@ fn zip248_invalid_vectors() {
         .filter(|test| {
             test.tx
                 .zcash_deserialize_into::<Transaction>()
-                .is_ok_and(|tx| tx.check_v7_consensus_rules().is_ok())
+                .is_ok_and(|tx| {
+                    tx.decompress()
+                        .is_ok_and(|tx| tx.check_v7_consensus_rules().is_ok())
+                })
         })
         .map(|test| test.name)
         .collect();
@@ -353,7 +359,8 @@ fn pq_mixed_matches_the_independent_digests() {
         hex::encode(tx.auth_digest().expect("v7 has one").0),
         "5626ef992f44cfeeae353f0af2031bd467404ef4a68ad2c068405aa5980660ff"
     );
-    assert_eq!(tx.check_v7_consensus_rules(), Ok(()));
+    let typed = tx.decompress().expect("the transaction has no points");
+    assert_eq!(typed.check_v7_consensus_rules(), Ok(()));
     assert!(tx.has_pq_transparent_data());
     assert_eq!((tx.inputs().len(), tx.outputs().len()), (1, 1));
 }
@@ -378,13 +385,19 @@ fn malformed_pq_data_does_not_panic() {
             };
             let consumed = bytes.len() - reader.len();
             assert_eq!(tx.zcash_serialize_to_vec().unwrap(), bytes[..consumed]);
-            let _ = tx.check_v7_consensus_rules();
+            let typed = tx.decompress();
+            let _ = typed.as_ref().map(|typed| typed.check_v7_consensus_rules());
             let _ = (tx.to_string(), format!("{tx:?}"), tx.lock_time());
             let _ = (tx.has_pq_transparent_data(), tx.inputs(), tx.outputs());
-            let has_inputs = tx.transparent_bundle().is_some_and(|b| b.has_inputs());
+            let has_inputs = tx
+                .compressed()
+                .body()
+                .as_v7()
+                .and_then(|body| body.transparent())
+                .is_some_and(|effects| effects.has_inputs());
             assert_eq!(
                 SigHasher::new(&tx, NetworkUpgrade::Nu8, Arc::new(vec![])).is_err(),
-                has_inputs
+                has_inputs || typed.is_err()
             );
             let _ = UnminedTx::from(Arc::new(tx));
             parsed += 1;
@@ -430,7 +443,11 @@ fn invalid_pq_fields_are_rejected() {
         let tx = Transaction::zcash_deserialize(&bytes[..]);
         assert_eq!(tx.is_ok(), parses, "{name}");
         assert!(
-            tx.is_err() || tx.unwrap().check_v7_consensus_rules().is_err(),
+            tx.is_err()
+                || tx
+                    .unwrap()
+                    .decompress()
+                    .is_ok_and(|tx| tx.check_v7_consensus_rules().is_err()),
             "{name}"
         );
     }

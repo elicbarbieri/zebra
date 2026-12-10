@@ -2,7 +2,10 @@
 
 use zcash_protocol::value::Zatoshis;
 
-use zcash_primitives::transaction::{self as zp_tx};
+use zcash_primitives::transaction::{
+    self as zp_tx,
+    bytes::{TransparentOutPointBytes, TransparentOutputBytes},
+};
 
 use crate::{
     amount::Amount,
@@ -14,44 +17,61 @@ use crate::{
 
 // ── Transparent Input ────────────────────────────────────────────────
 
-/// Convert a librustzcash `TxIn<Authorized>` into a Zebra `transparent::Input`.
+/// Transparent input as encoded, shared by the V1-V6 and V7 wire layouts
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug)]
+pub struct TransparentInput<'a> {
+    pub prevout: &'a TransparentOutPointBytes,
+    pub script_sig: &'a [u8],
+    pub sequence: u32,
+}
+
+impl TransparentInput<'_> {
+    /// Returns `true` for a coinbase input, which has a null prevout.
+    pub fn has_null_prevout(&self) -> bool {
+        is_null_prevout(self.prevout)
+    }
+}
+
+/// Returns `true` for the prevout of a coinbase input: an all-zero hash and index `u32::MAX`.
+pub(crate) fn is_null_prevout(prevout: &TransparentOutPointBytes) -> bool {
+    zcash_transparent::bundle::OutPoint::from(*prevout) == zcash_transparent::bundle::OutPoint::NULL
+}
+
+/// Convert a transparent input's wire fields into a Zebra `transparent::Input`.
 ///
-/// Coinbase inputs are detected by checking for the null `OutPoint`.
-pub fn txin_to_input(
-    txin: &zcash_transparent::bundle::TxIn<zcash_transparent::bundle::Authorized>,
+/// Coinbase inputs are detected by checking for the null prevout.
+pub(crate) fn input_from_bytes(
+    input: TransparentInput<'_>,
 ) -> Result<transparent::Input, SerializationError> {
-    if *txin.prevout() == zcash_transparent::bundle::OutPoint::NULL {
+    if is_null_prevout(input.prevout) {
         // Coinbase input: the script_sig contains the encoded height + miner data.
         //
         // The genesis coinbase predates BIP-34, so its script has no height prefix and must be
         // special-cased, exactly as `Input::zcash_deserialize` does. Parsing it as a height push
         // would otherwise yield a bogus height instead of `Height::MIN`.
-        let script_bytes = txin.script_sig().0 .0.clone();
-        let (height, data) = if script_bytes.as_slice()
-            == crate::transparent::serialize::GENESIS_COINBASE_SCRIPT_SIG
-        {
-            (
-                block::Height::MIN,
-                crate::transparent::serialize::GENESIS_COINBASE_SCRIPT_SIG.to_vec(),
-            )
-        } else {
-            crate::transparent::serialize::parse_coinbase_height(&script_bytes)?
-        };
+        let (height, data) =
+            if input.script_sig == crate::transparent::serialize::GENESIS_COINBASE_SCRIPT_SIG {
+                (
+                    block::Height::MIN,
+                    crate::transparent::serialize::GENESIS_COINBASE_SCRIPT_SIG.to_vec(),
+                )
+            } else {
+                crate::transparent::serialize::parse_coinbase_height(input.script_sig)?
+            };
         Ok(transparent::Input::Coinbase {
             height,
             data,
-            sequence: txin.sequence(),
+            sequence: input.sequence,
         })
     } else {
-        let prevout = txin.prevout();
-        let hash_bytes: [u8; 32] = *prevout.hash();
         Ok(transparent::Input::PrevOut {
             outpoint: OutPoint {
-                hash: transaction::Hash(hash_bytes),
-                index: prevout.n(),
+                hash: transaction::Hash(*input.prevout.hash().as_ref()),
+                index: input.prevout.index(),
             },
-            unlock_script: Script::new(&txin.script_sig().0 .0),
-            sequence: txin.sequence(),
+            unlock_script: Script::new(input.script_sig),
+            sequence: input.sequence,
         })
     }
 }
@@ -97,14 +117,17 @@ pub fn input_to_txin(
 
 // ── Transparent Output ───────────────────────────────────────────────
 
-/// Convert a librustzcash `TxOut` into a Zebra `transparent::Output`.
-pub fn txout_to_output(txout: &zcash_transparent::bundle::TxOut<Zatoshis>) -> transparent::Output {
-    let value_u64: u64 = txout.value().into();
-    transparent::Output {
-        value: Amount::try_from(value_u64 as i64)
-            .expect("librustzcash Zatoshis is always a valid non-negative Amount"),
-        lock_script: Script::new(&txout.script_pubkey().0 .0),
-    }
+/// Convert a transparent output's wire fields into a Zebra `transparent::Output`.
+///
+/// Returns an error if the value is outside the monetary range.
+pub(crate) fn output_from_bytes(
+    output: &TransparentOutputBytes,
+) -> Result<transparent::Output, SerializationError> {
+    Ok(transparent::Output {
+        value: Amount::try_from(output.value().to_i64())
+            .map_err(|_| SerializationError::Parse("transparent output value out of range"))?,
+        lock_script: Script::new(output.script_pubkey().as_bytes()),
+    })
 }
 
 /// Convert a Zebra `transparent::Output` into a librustzcash `TxOut`.
@@ -175,90 +198,6 @@ pub(crate) fn branch_id_to_network_upgrade(
     crate::parameters::NetworkUpgrade::try_from(u32::from(branch_id)).ok()
 }
 
-// ── Sprout JoinSplit fields not exposed by `zcash_primitives` ─────────
-
-/// The number of note ciphertexts in a Sprout JoinSplit description.
-const ZC_NUM_JS_OUTPUTS: usize = 2;
-
-/// The size of one Sprout note ciphertext.
-pub const SPROUT_CIPHERTEXT_SIZE: usize = 601;
-
-/// The size of a Groth16 Sprout proof (v4 JoinSplits).
-const GROTH_PROOF_SIZE: usize = 48 + 96 + 48;
-
-/// The size of a PHGR13 Sprout proof (v2 and v3 JoinSplits).
-const PHGR_PROOF_SIZE: usize = 33 + 33 + 65 + 33 + 33 + 33 + 33 + 33;
-
-/// The offset of `ephemeralKey` within a serialized JoinSplit description:
-/// `vpub_old` and `vpub_new` (8 bytes each), `anchor`, two `nullifiers`, two `commitments`.
-const JS_EPHEMERAL_KEY_OFFSET: usize = 8 + 8 + 32 + (2 * 32) + (2 * 32);
-
-/// Returns the `ephemeralKey`, proof, and `encCiphertexts` of a Sprout JoinSplit description.
-///
-/// [`JsDescription`](zcash_primitives::transaction::components::sprout::JsDescription) exposes
-/// accessors for its other fields, but keeps `ephemeralKey` and `encCiphertexts` private, and only
-/// exposes the proof for the Groth16 variant, so all three are read back out of its serialization.
-/// If upstream gains accessors for them, this can be deleted.
-///
-/// The proof is 192 bytes for Groth16 (V4 transactions) and 296 bytes for PHGR13 (V2/V3
-/// transactions).
-///
-/// The returned 32-byte values are in wire order; callers that render them for RPCs must reverse
-/// them, as they do for every other 32-byte JoinSplit field. The proof and the ciphertexts are not
-/// reversed by `zcashd`, so they are rendered in the wire order returned here.
-pub fn sprout_joinsplit_key_proof_and_ciphertexts(
-    joinsplit: &zcash_primitives::transaction::components::sprout::JsDescription,
-) -> (
-    [u8; 32],
-    Vec<u8>,
-    [[u8; SPROUT_CIPHERTEXT_SIZE]; ZC_NUM_JS_OUTPUTS],
-) {
-    // `ephemeralKey`, `randomSeed`, then two `vmacs`, then the proof, then the ciphertexts.
-    let proof_offset = JS_EPHEMERAL_KEY_OFFSET + 32 + 32 + (2 * 32);
-    let proof_size = if joinsplit.groth_proof_bytes().is_some() {
-        GROTH_PROOF_SIZE
-    } else {
-        PHGR_PROOF_SIZE
-    };
-    let ciphertexts_offset = proof_offset + proof_size;
-    let joinsplit_size = ciphertexts_offset + (ZC_NUM_JS_OUTPUTS * SPROUT_CIPHERTEXT_SIZE);
-
-    let mut bytes = Vec::with_capacity(joinsplit_size);
-    joinsplit
-        .write(&mut bytes)
-        .expect("writing a JoinSplit to a vec cannot fail");
-
-    // Guard the offsets against an upstream layout change. The total length pins the size of every
-    // field, and `vmacs[1]` is the last field before the proof that is reachable through a public
-    // accessor, so finding it immediately before `proof_offset` pins the offsets read below.
-    //
-    // Checking the length first keeps the slicing below in range if upstream ever shortens the
-    // encoding.
-    debug_assert_eq!(
-        bytes.len(),
-        joinsplit_size,
-        "the JoinSplit wire layout must match the offsets used here",
-    );
-    debug_assert_eq!(
-        &bytes[proof_offset - 32..proof_offset],
-        &joinsplit.macs()[1][..],
-        "the JoinSplit wire layout must match the offsets used here",
-    );
-
-    let mut ephemeral_key = [0u8; 32];
-    ephemeral_key.copy_from_slice(&bytes[JS_EPHEMERAL_KEY_OFFSET..JS_EPHEMERAL_KEY_OFFSET + 32]);
-
-    let proof = bytes[proof_offset..ciphertexts_offset].to_vec();
-
-    let mut ciphertexts = [[0u8; SPROUT_CIPHERTEXT_SIZE]; ZC_NUM_JS_OUTPUTS];
-    for (i, ciphertext) in ciphertexts.iter_mut().enumerate() {
-        let start = ciphertexts_offset + i * SPROUT_CIPHERTEXT_SIZE;
-        ciphertext.copy_from_slice(&bytes[start..start + SPROUT_CIPHERTEXT_SIZE]);
-    }
-
-    (ephemeral_key, proof, ciphertexts)
-}
-
 // ── Rebuilding transaction data ──────────────────────────────────────
 
 /// The transparent bundle of an authorized transaction.
@@ -271,8 +210,17 @@ type SaplingBundle =
 
 /// An Orchard-shaped bundle of an authorized transaction, used by both the Orchard and
 /// Ironwood pools.
-type OrchardBundle =
+pub(crate) type OrchardBundle =
     orchard::Bundle<orchard::bundle::Authorized, zcash_protocol::value::ZatBalance>;
+
+/// Parts of a V1-V6 transaction that the test helpers replace when they rebuild it
+#[cfg(any(test, feature = "proptest-impl"))]
+pub(crate) struct TransactionParts {
+    pub branch_id: zcash_protocol::consensus::BranchId,
+    pub expiry_height: zcash_protocol::consensus::BlockHeight,
+    pub transparent: Option<TransparentBundle>,
+    pub orchard: Option<OrchardBundle>,
+}
 
 /// Builds [`TransactionData`] from its parts, routing v6 transactions through
 /// [`TransactionData::from_parts_v6`].

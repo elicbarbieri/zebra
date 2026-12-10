@@ -371,7 +371,7 @@ async fn verify(network: &Network, block: &Arc<Block>, utxos: &Utxos) -> Verdict
 
 /// Returns the fee that `transaction` states, in zatoshis.
 fn stated_fee(transaction: &Transaction) -> Option<u64> {
-    transaction.value_pool_deltas().fee().map(u64::from)
+    transaction.v7_value_pool_deltas()?.fee().map(u64::from)
 }
 
 /// From NU8, a block with a V5 coinbase transaction can have V5, V6 and V7 transactions, but no
@@ -768,7 +768,7 @@ fn nu8_block_with_v7_coinbase_states_its_subsidy_deposits_and_fees() {
     // The transaction ID doesn't commit to the signature.
     let broken_signature: Arc<Transaction> = {
         let bundle = ironwood_payout.ironwood_bundle().unwrap();
-        let signature = <[u8; 64]>::from(bundle.authorization().binding_signature());
+        let signature = *bundle.binding_sig();
         let mut bytes = ironwood_payout.zcash_serialize_to_vec().unwrap();
         let position = bytes
             .windows(signature.len())
@@ -925,6 +925,7 @@ fn nu8_block_with_v7_coinbase_states_its_subsidy_deposits_and_fees() {
     assert_eq!(
         crate::transaction::check_block_context_rules(
             &unassigned_lockbox_coinbase,
+            None,
             &crate::transaction::BlockContext {
                 height: NU8_HEIGHT,
                 time: chrono::DateTime::<chrono::Utc>::MAX_UTC,

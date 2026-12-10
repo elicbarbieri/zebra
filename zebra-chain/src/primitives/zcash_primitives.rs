@@ -1,7 +1,7 @@
 //! Contains code that interfaces with the zcash_primitives crate from
 //! librustzcash.
 
-use std::{io, ops::Deref, sync::Arc};
+use std::{io, sync::Arc};
 
 use zcash_primitives::transaction::{self as zp_tx, sighash::PrecomputedSighashData};
 use zcash_protocol::value::{BalanceError, ZatBalance, Zatoshis};
@@ -299,6 +299,15 @@ impl PrecomputedTxData {
         nu: NetworkUpgrade,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
     ) -> Result<PrecomputedTxData, Error> {
+        Self::from_decompressed(tx.decompress()?, nu, all_previous_outputs)
+    }
+
+    /// [`PrecomputedTxData::new`], for a transaction that is already decompressed.
+    pub(crate) fn from_decompressed(
+        tx: zp_tx::Transaction,
+        nu: NetworkUpgrade,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+    ) -> Result<PrecomputedTxData, Error> {
         let branch_id = nu
             .branch_id()
             .and_then(|cbid| zcash_protocol::consensus::BranchId::try_from(cbid).ok())
@@ -306,8 +315,11 @@ impl PrecomputedTxData {
 
         // For V5+ transactions, the branch_id is embedded and must match.
         // For V4 transactions, use the network upgrade's branch_id for the sighash.
-        let tx_branch_id = tx.inner().deref().consensus_branch_id();
-        if tx.version() >= 5 && tx_branch_id != branch_id {
+        let embeds_branch_id = !matches!(
+            tx.version(),
+            zp_tx::TxVersion::Sprout(_) | zp_tx::TxVersion::V3 | zp_tx::TxVersion::V4
+        );
+        if embeds_branch_id && tx.consensus_branch_id() != branch_id {
             return Err(Error::InvalidConsensusBranchId);
         }
 
@@ -316,22 +328,19 @@ impl PrecomputedTxData {
 
     /// Computes precomputed sighash data with an explicit consensus branch ID.
     ///
-    /// Clones the transaction to get an owned `TransactionData` for `map_authorization`,
-    /// reconstructing with the correct `branch_id` for V1-V4 sighash computation.
+    /// Reconstructs the transaction with the correct `branch_id` for V1-V4 sighash computation.
     ///
     /// Returns an error for a V7 transaction with more transparent inputs, post-quantum inputs,
     /// Sapling spends, Orchard actions or Ironwood actions than [`MAX_V7_SIGNATURE_POSITIONS`].
     fn from_transaction_with_branch_id(
-        tx: &crate::transaction::Transaction,
+        tx: zp_tx::Transaction,
         branch_id: zcash_protocol::consensus::BranchId,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
     ) -> Result<PrecomputedTxData, Error> {
-        // Clone the transaction to get an owned TransactionData we can transform.
-        //
         // The rebuild must preserve every bundle: losing the Ironwood one would leave
         // `PrecomputedTxData::ironwood_bundle` empty, and the verifier queues an Ironwood proof
         // check only when that returns `Some`.
-        let data = tx.inner().clone().into_data();
+        let data = tx.into_data();
 
         // `zcash_primitives` pairs each spent coin with an outpoint, and refuses a list whose
         // length or outpoints don't match the inputs. Zebra's callers give the legacy coins in
@@ -350,7 +359,7 @@ impl PrecomputedTxData {
         );
         if commits_to_every_input
             && all_previous_outputs.len() != legacy_inputs.len()
-            && !(tx.is_coinbase() && all_previous_outputs.is_empty())
+            && !(zp_tx::coinbase::is_coinbase(&data) && all_previous_outputs.is_empty())
         {
             return Err(Error::Conversion(format!(
                 "a transaction with {} transparent inputs was given {} previous outputs",
@@ -444,6 +453,14 @@ impl PrecomputedTxData {
         match &self.digests {
             PrecomputedDigests::PreV7(sighash_data) => sighash_data.tx().ironwood_bundle().cloned(),
             PrecomputedDigests::V7(v7) => v7.tx.ironwood_bundle().cloned(),
+        }
+    }
+
+    /// Returns the Sprout bundle of the transaction.
+    pub fn sprout_bundle(&self) -> Option<&zp_tx::components::sprout::Bundle> {
+        match &self.digests {
+            PrecomputedDigests::PreV7(sighash_data) => sighash_data.tx().sprout_bundle(),
+            PrecomputedDigests::V7(v7) => v7.tx.sprout_bundle(),
         }
     }
 

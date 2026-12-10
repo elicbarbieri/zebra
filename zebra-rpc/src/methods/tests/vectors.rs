@@ -7167,8 +7167,9 @@ async fn regtest_v7_transaction_is_refused_before_nu8_and_mined_from_nu8() {
     // The coinbase transaction of block 1 pays one Sapling note to the key. It is the only note
     // in the Sapling note commitment tree, so its path and the tree's root are known.
     let block_1 = mine(&rpc, &net).await;
-    let bundle = block_1.transactions[0].sapling_bundle();
-    let [output] = bundle
+    let coinbase = block_1.transactions[0].decompress().unwrap();
+    let [output] = coinbase
+        .sapling_bundle()
         .expect("the coinbase pays the key")
         .shielded_outputs()
     else {
@@ -7269,7 +7270,7 @@ async fn regtest_v7_transaction_is_refused_before_nu8_and_mined_from_nu8() {
         .collect();
     assert_eq!(transactions, [v7.hash()]);
     // The V7 coinbase states the fee before the part that ZIP 235 removes from circulation.
-    let deltas = block_3.transactions[0].value_pool_deltas();
+    let deltas = block_3.transactions[0].v7_value_pool_deltas().unwrap();
     let fees = deltas.value_delta(zcash_primitives::transaction::zip248::BundleType::FEE);
     assert_eq!(fees.map(i64::from), i64::try_from(FEE).ok());
 

@@ -95,6 +95,21 @@ impl SigHasher {
         })
     }
 
+    /// [`SigHasher::new`], for a transaction that [`Transaction::decompress`] already converted.
+    pub fn from_decompressed(
+        decompressed: zcash_primitives::transaction::Transaction,
+        nu: NetworkUpgrade,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+    ) -> Result<Self, Error> {
+        Ok(SigHasher {
+            precomputed_tx_data: PrecomputedTxData::from_decompressed(
+                decompressed,
+                nu,
+                all_previous_outputs,
+            )?,
+        })
+    }
+
     /// Calculate the sighash for the current transaction.
     ///
     /// # Details
@@ -158,6 +173,13 @@ impl SigHasher {
         &self,
     ) -> Option<::orchard::bundle::Bundle<::orchard::bundle::Authorized, ZatBalance>> {
         self.precomputed_tx_data.ironwood_bundle()
+    }
+
+    /// Returns the Sprout bundle in the precomputed transaction data.
+    pub fn sprout_bundle(
+        &self,
+    ) -> Option<&zcash_primitives::transaction::components::sprout::Bundle> {
+        self.precomputed_tx_data.sprout_bundle()
     }
 
     /// Returns the Sapling bundle in the precomputed transaction data.

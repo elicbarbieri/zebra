@@ -325,6 +325,11 @@ pub enum TransactionError {
     #[error("V7 transaction breaks a ZIP 248 consensus rule: {0}")]
     V7ConsensusRule(String),
 
+    /// The transaction breaks a curve point rule, which parsing defers to
+    /// `Transaction::decompress`. Holds that error's message.
+    #[error("transaction has an invalid point encoding: {0}")]
+    InvalidPointEncoding(String),
+
     #[error(
         "V7 transaction's transparent value pool delta MUST be the total value of its \
          transparent inputs minus the total value of its transparent outputs"
@@ -485,6 +490,7 @@ impl TransactionError {
             | LockedUntilAfterBlockHeight(_)
             | LockedUntilAfterBlockTime(_)
             | V7ConsensusRule(_)
+            | InvalidPointEncoding(_)
             | V7NsmAddsValue
             | SpentValueDeltaMismatch => 100,
 
