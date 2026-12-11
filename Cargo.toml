@@ -437,3 +437,18 @@ unwrap_in_result = "warn"
 
 # TODOs: fix this lint eventually
 result_large_err = "allow"
+
+# librustzcash NU8 pre-releases + `CompressedTransaction` (elicbarbieri/librustzcash `pr/lazy-point-decompression-v8-pre1`)
+# - crate versions = the published pre-releases, so every workspace crate resolves to this one rev
+# - drop once `CompressedTransaction` is released
+[patch.crates-io]
+equihash = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
+f4jumble = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
+zcash_address = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
+zcash_encoding = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
+zcash_history = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
+zcash_keys = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
+zcash_primitives = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
+zcash_proofs = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
+zcash_protocol = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }
+zcash_transparent = { git = "https://github.com/elicbarbieri/librustzcash.git", rev = "62e0991bf476076f51d32001d93a05672e77154b" }

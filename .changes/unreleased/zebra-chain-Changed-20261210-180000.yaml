@@ -1,0 +1,4 @@
+project: zebra-chain
+kind: Changed
+body: Patched the librustzcash crates (`zcash_primitives`, `zcash_proofs`, `zcash_transparent`, `zcash_keys`, `zcash_address`, `zcash_protocol`, `zcash_encoding`, `zcash_history`, `equihash`, `f4jumble`) to a librustzcash revision with the same pre-release versions plus `CompressedTransaction`.
+time: 2026-12-10T18:00:00.000000000Z
