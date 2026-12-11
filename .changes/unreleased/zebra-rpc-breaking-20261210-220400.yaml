@@ -1,0 +1,4 @@
+project: zebra-rpc
+kind: breaking
+body: Changed the `cv` field of `ShieldedSpend` and `ShieldedOutput` from `ValueCommitment` to `[u8; 32]` in display order. The JSON is unchanged. `sendrawtransaction` rejects transactions with invalid point encodings as undecodable.
+time: 2026-12-10T22:04:00.000000000Z

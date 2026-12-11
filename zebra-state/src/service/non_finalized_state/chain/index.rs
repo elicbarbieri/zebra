@@ -98,9 +98,8 @@ impl BlockTransparentTransfers {
         {
             let tx_location = TransactionLocation::from_usize(block.height, index);
             // PQ output `j` follows the legacy outputs, at output index `vout.len() + j`.
-            let output_count = transaction
-                .transparent_bundle()
-                .map_or(0, |bundle| bundle.vout().len() + bundle.pq_outputs().len());
+            let output_count =
+                transaction.transparent_output_count() + transaction.pq_output_count();
             for output_index in 0..output_count {
                 let outpoint = transparent::OutPoint {
                     hash: *hash,

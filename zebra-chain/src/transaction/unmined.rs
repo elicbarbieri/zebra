@@ -213,6 +213,9 @@ impl UnminedTxId {
 ///
 /// This transaction has been structurally verified.
 /// (But it might still need semantic or contextual verification.)
+///
+/// - Point rules not checked here ([`Transaction::decompress`])
+/// - Checked where untrusted bytes enter (`tx` codec, `sendrawtransaction`) & by the verifier
 #[derive(Clone, Eq, PartialEq)]
 pub struct UnminedTx {
     /// The unmined transaction itself.

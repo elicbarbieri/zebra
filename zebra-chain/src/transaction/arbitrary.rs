@@ -986,7 +986,7 @@ pub fn transaction_to_fake_v5(
             ));
 
             // For V4, carry over the sapling bundle (already in zcash_primitives format)
-            let sapling_bundle = trans.0.sapling_bundle().cloned();
+            let sapling_bundle = trans.data().sapling_bundle().cloned();
 
             let tx_data = zp_tx::TransactionData::from_parts(
                 TxVersion::V5,
@@ -1000,7 +1000,7 @@ pub fn transaction_to_fake_v5(
             )
             .expect("not a v7 transaction");
 
-            Transaction(tx_data.freeze().expect("rebuilt from valid transaction"))
+            Transaction::from_data(tx_data)
         }
     }
 }

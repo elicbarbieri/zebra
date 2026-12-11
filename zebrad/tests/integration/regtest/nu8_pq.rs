@@ -76,6 +76,7 @@ fn v7(
         LockTime::unlocked(),
         Height(0),
     );
+    let unbalanced = unbalanced.decompress()?;
     let unbalanced: &TransactionData<Authorized> = &unbalanced;
     let fee = ZatBalance::from_u64(FEE)?;
     let deltas = ValuePoolDeltas::from_entries(

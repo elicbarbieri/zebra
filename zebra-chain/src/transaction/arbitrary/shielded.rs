@@ -343,6 +343,7 @@ pub fn with_orchard_value_balance(
     let balance = ZatBalance::from_i64(value_balance).expect("a valid signed amount");
 
     let bundle = tx
+        .data()
         .orchard_bundle()
         .expect("the transaction must have an Orchard bundle")
         .clone()
@@ -359,7 +360,7 @@ pub fn with_orchard_value_balance(
 pub fn insert_fake_orchard_shielded_data(
     tx: crate::transaction::Transaction,
 ) -> crate::transaction::Transaction {
-    let branch_id = tx.inner().consensus_branch_id();
+    let branch_id = tx.data().consensus_branch_id();
     let bundle = fake_bundle_for_branch(branch_id, ::orchard::ValuePool::Orchard, 1, 0xF00D)
         .expect("the Orchard pool is defined for this transaction's branch");
 
@@ -374,7 +375,8 @@ pub fn with_orchard_flags(
     tx: crate::transaction::Transaction,
     flags: Flags,
 ) -> crate::transaction::Transaction {
-    let bundle = tx
+    let data = tx.data();
+    let bundle = data
         .orchard_bundle()
         .expect("the transaction must have an Orchard bundle");
 
@@ -403,7 +405,8 @@ pub fn with_orchard_flags(
 pub fn with_garbage_orchard_authorization(
     tx: crate::transaction::Transaction,
 ) -> crate::transaction::Transaction {
-    let bundle = tx
+    let data = tx.data();
+    let bundle = data
         .orchard_bundle()
         .expect("the transaction must have an Orchard bundle");
 

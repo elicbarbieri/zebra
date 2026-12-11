@@ -95,7 +95,8 @@ pub(super) fn overpaying(
 
     if ironwood {
         let built = more_subsidy.built_with_ironwood_payout(network, [0; 32]);
-        let bundle = || built.ironwood_bundle().cloned();
+        let typed = built.decompress().unwrap();
+        let bundle = || typed.ironwood_bundle().cloned();
         let lower_balance = bundle().map(|bundle| {
             let balance = zcash_protocol::value::ZatBalance::from_i64(-payout);
             bundle

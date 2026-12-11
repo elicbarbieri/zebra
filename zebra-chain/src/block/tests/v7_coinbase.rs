@@ -690,6 +690,7 @@ fn block_with_the_smallest_v7_coinbase_parses() {
     let coinbase = Transaction::smallest_v7_coinbase(&network, NU8_HEIGHT)
         .expect("the smallest coinbase is valid");
     coinbase
+        .data()
         .check_v7_consensus_rules()
         .expect("the smallest coinbase follows the V7 rules");
     assert!(coinbase.is_coinbase());
@@ -822,7 +823,7 @@ fn v7_coinbase_may_remove_value_from_circulation() {
     let partial = coinbase_spec
         .build_transparent_with_zip233(&network, amount(removed))
         .expect("partial removal coinbase builds");
-    assert_eq!(partial.check_v7_consensus_rules(), Ok(()));
+    assert_eq!(partial.data().check_v7_consensus_rules(), Ok(()));
     assert_eq!(partial.zip233_amount(), amount(removed));
     assert_eq!(
         partial.nsm_value_balance().nsm_amount().zatoshis(),
@@ -841,7 +842,7 @@ fn v7_coinbase_may_remove_value_from_circulation() {
     let full = coinbase_spec
         .build_transparent_with_zip233(&network, amount(payout))
         .expect("full removal coinbase builds");
-    assert_eq!(full.check_v7_consensus_rules(), Ok(()));
+    assert_eq!(full.data().check_v7_consensus_rules(), Ok(()));
     assert!(full.outputs().is_empty());
     assert_eq!(full.zip233_amount(), amount(payout));
     assert!(subsidy_checks(&network, &block_with(vec![Arc::new(full)]), subsidy, fees).is_ok());
@@ -909,7 +910,7 @@ fn v7_coinbase_may_remove_value_from_circulation() {
         Default::default(),
     )
     .unwrap();
-    let bad_tx = Transaction(bad_data.freeze().unwrap());
+    let bad_tx = Transaction::from_data(bad_data);
     assert_eq!(
         subsidy_checks(&network, &block_with(vec![Arc::new(bad_tx)]), subsidy, fees),
         Err(SubsidyError::InvalidMinerFees)

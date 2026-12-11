@@ -34,6 +34,9 @@ fn finalized_chain(tip: u32, sapling: &[u32]) -> FinalizedState {
     let fixture = v5_transactions(network.block_iter())
         .find(|tx| tx.sapling_outputs().next().is_some())
         .expect("the Mainnet test vectors have a V5 Sapling output");
+    let fixture = fixture
+        .decompress()
+        .expect("the fixture's points are valid");
     let fixture_bundle = fixture
         .sapling_bundle()
         .expect("the fixture has a Sapling bundle");

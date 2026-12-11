@@ -458,6 +458,7 @@ async fn orchard_nu6_3_rules_apply_after_consensus_branch_id() {
     assert_eq!(
         super::check_common_consensus_rules(
             &v5_deposit,
+            None,
             nu6_3_height,
             NetworkUpgrade::Nu6_3,
             &network,
@@ -468,6 +469,7 @@ async fn orchard_nu6_3_rules_apply_after_consensus_branch_id() {
     assert_eq!(
         super::check_common_consensus_rules(
             &v5_deposit,
+            None,
             pre_nu6_3_height,
             NetworkUpgrade::Nu6_2,
             &network,
@@ -497,6 +499,7 @@ async fn orchard_nu6_3_rules_apply_after_consensus_branch_id() {
     assert_eq!(
         super::check_common_consensus_rules(
             &v5_deposit,
+            None,
             nu6_3_height,
             NetworkUpgrade::Nu6_3,
             &network,
@@ -515,6 +518,7 @@ async fn orchard_nu6_3_rules_apply_after_consensus_branch_id() {
     assert_eq!(
         super::check_common_consensus_rules(
             &orchard_coinbase,
+            None,
             nu6_3_height,
             NetworkUpgrade::Nu6_3,
             &network,
@@ -527,6 +531,7 @@ async fn orchard_nu6_3_rules_apply_after_consensus_branch_id() {
     assert_eq!(
         super::check_common_consensus_rules(
             &orchard_coinbase,
+            None,
             nu6_3_height,
             NetworkUpgrade::Nu6_3,
             &network,
@@ -562,9 +567,7 @@ fn with_sapling_bundle(
         >,
     >,
 ) -> Transaction {
-    let parts: &zcash_primitives::transaction::TransactionData<
-        zcash_primitives::transaction::Authorized,
-    > = tx;
+    let parts = tx.decompress().expect("the transaction has valid points");
     let data = zcash_primitives::transaction::TransactionData::from_parts(
         parts.version(),
         parts.consensus_branch_id(),
@@ -588,7 +591,8 @@ fn with_sapling_bundle(
 /// Returns a copy of `tx` whose Sapling bundle carries `value_balance`. Panics if `tx` has no
 /// Sapling bundle.
 fn with_sapling_value_balance(tx: &Transaction, value_balance: i64) -> Transaction {
-    let bundle = tx
+    let typed = tx.decompress().expect("the transaction has valid points");
+    let bundle = typed
         .sapling_bundle()
         .expect("the transaction has a Sapling bundle");
 
@@ -610,6 +614,7 @@ fn with_sapling_output(tx: &Transaction) -> Transaction {
     let fixture = v5_transactions(Network::Mainnet.block_iter())
         .find(|tx| tx.sapling_outputs().next().is_some())
         .expect("Mainnet fixtures contain a V5 Sapling output");
+    let fixture = fixture.decompress().expect("a mined transaction");
     let bundle = fixture.sapling_bundle().expect("fixture has Sapling data");
 
     with_sapling_bundle(
@@ -825,7 +830,7 @@ fn sapling_rules_on_block_test_vectors() {
     let pre_nu8_height = nu8_height.previous().expect("NU8 activates above genesis");
     let shared_rules = |tx: &Transaction, height| {
         let upgrade = NetworkUpgrade::current(&network, height);
-        super::check_structure_and_network_rules(tx, height, upgrade, &network)
+        super::check_structure_and_network_rules(tx, None, height, upgrade, &network)
     };
     for tx in [&deposit, &coinbase] {
         assert_eq!(shared_rules(tx, pre_nu8_height), Ok(()));
@@ -860,6 +865,7 @@ async fn sapling_rules_apply_in_blocks_and_mempool_after_branch_id() {
     assert_eq!(
         super::check_block_context_rules(
             &deposit,
+            None,
             &block_at(nu8_height),
             &network,
             &ShieldedPoolFreezes::builtin(&network)
@@ -890,6 +896,7 @@ async fn sapling_rules_apply_in_blocks_and_mempool_after_branch_id() {
     assert_eq!(
         super::check_block_context_rules(
             &with_sapling_output(&v4_coinbase),
+            None,
             &block_at(nu8_height),
             &network,
             &ShieldedPoolFreezes::builtin(&network)
@@ -910,6 +917,7 @@ async fn sapling_rules_apply_in_blocks_and_mempool_after_branch_id() {
     assert_eq!(
         super::check_common_consensus_rules(
             &nu7_deposit,
+            None,
             nu8_height,
             NetworkUpgrade::Nu8,
             &network,
@@ -920,6 +928,7 @@ async fn sapling_rules_apply_in_blocks_and_mempool_after_branch_id() {
     assert_eq!(
         super::check_common_consensus_rules(
             &nu7_deposit,
+            None,
             pre_nu8_height,
             NetworkUpgrade::Nu7,
             &network,
@@ -1075,6 +1084,7 @@ async fn mempool_zip218_sapling_limit_precedes_state_and_proofs() {
     let fixture = v5_transactions(Network::Mainnet.block_iter())
         .find(|tx| tx.sapling_outputs().next().is_some())
         .expect("mainnet fixtures contain a V5 Sapling output");
+    let fixture = fixture.decompress().expect("a mined transaction");
     let bundle = fixture.sapling_bundle().expect("fixture has Sapling data");
     let output = &bundle.shielded_outputs()[0];
     let output = sapling_crypto::bundle::OutputDescription::from_parts(
@@ -1108,8 +1118,9 @@ async fn mempool_zip218_sapling_limit_precedes_state_and_proofs() {
             LockTime::unlocked(),
             Height(0),
         );
+        let template = template.decompress().expect("built from typed data");
         let data = zcash_primitives::transaction::TransactionData::from_parts(
-            template.tx_version(),
+            template.version(),
             template.consensus_branch_id(),
             0,
             zcash_protocol::consensus::BlockHeight::from_u32(0),
@@ -3983,7 +3994,8 @@ async fn v5_with_duplicate_orchard_action() {
         // bundle's binding proof/signature will no longer cover the new action
         // count, but the duplicate-nullifier check runs before orchard proof
         // verification, so the verifier short-circuits on the duplication.
-        let orig_bundle = tx
+        let typed = tx.decompress().expect("a mined transaction");
+        let orig_bundle = typed
             .orchard_bundle()
             .expect("filter guarantees orchard shielded data");
         let first_action = orig_bundle.actions().first().clone();
@@ -4516,7 +4528,7 @@ async fn shielded_pool_freeze_rejects_pool_components_in_blocks_and_mempool() {
             network_upgrade: NetworkUpgrade::current(&network, height),
         };
         let shared_rules =
-            |freezes| super::check_block_context_rules(&tx, &block, &network, &freezes);
+            |freezes| super::check_block_context_rules(&tx, None, &block, &network, &freezes);
 
         // Frozen below, then at, the transaction's height.
         let below = height
@@ -5761,12 +5773,11 @@ fn set_first_sapling_spend_rk(transaction: &mut Transaction, rk_bytes: [u8; 32])
 
     // Drift guard: prove the mutation landed on the rk field. If a serialization change
     // moves the offset, this fails instead of the test silently pinning nothing.
-    let parsed_rk: [u8; 32] = (*transaction
+    let parsed_rk = *transaction
         .sapling_spends()
         .next()
         .expect("mutated transaction keeps its sapling spend")
-        .rk())
-    .into();
+        .rk;
     assert_eq!(parsed_rk, rk_bytes, "rk offset drifted");
 }
 
@@ -5808,12 +5819,11 @@ fn set_first_sapling_output_epk(transaction: &mut Transaction, epk_bytes: [u8; 3
 
     // Drift guard: prove the mutation landed on the epk field. If a serialization change
     // moves the offset, this fails instead of the test silently pinning nothing.
-    let parsed_epk = transaction
+    let parsed_epk = *transaction
         .sapling_outputs()
         .next()
         .expect("mutated transaction keeps its sapling output")
-        .ephemeral_key()
-        .0;
+        .ephemeral_key;
     assert_eq!(parsed_epk, epk_bytes, "epk offset drifted");
 }
 
@@ -6127,7 +6137,9 @@ fn with_note_encryption_vector(
 
     let bundle_version =
         zcash_primitives::transaction::components::orchard::bundle_version_for_branch(
-            tx.consensus_branch_id(),
+            tx.compressed()
+                .consensus_branch_id()
+                .expect("a v5 transaction encodes its branch ID"),
             ::orchard::ValuePool::Orchard,
         )
         .expect("a mined v5 transaction is on a branch that defines the Orchard pool");

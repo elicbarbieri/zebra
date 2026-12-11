@@ -579,7 +579,11 @@ pub fn coinbase_outputs_are_decryptable(
         return Err(TransactionError::NotCoinbase);
     }
 
-    if !zcash_note_encryption::decrypts_successfully(transaction, network, height) {
+    let decompressed = transaction
+        .decompress()
+        .map_err(|error| TransactionError::InvalidPointEncoding(error.to_string()))?;
+
+    if !zcash_note_encryption::decrypts_successfully(&decompressed, network, height) {
         return Err(TransactionError::CoinbaseOutputsNotDecryptable);
     }
 
@@ -792,8 +796,8 @@ pub fn transparent_delta_matches_spent_coins(
         .sum();
 
     let delta = tx
-        .value_pool_deltas()
-        .value_delta(BundleType::TRANSPARENT)
+        .v7_value_pool_deltas()
+        .and_then(|deltas| deltas.value_delta(BundleType::TRANSPARENT))
         .map_or(0, i64::from);
     let spent_less_created = spent - created;
 

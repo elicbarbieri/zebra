@@ -193,7 +193,9 @@ fn signed_transparent_v7_signs_the_zip_248_sighash() {
 
     assert_eq!(tx.version(), 7);
     assert_eq!(tx.network_upgrade(), Some(NetworkUpgrade::Nu8));
-    tx.check_v7_consensus_rules()
+    tx.decompress()
+        .expect("a built transaction has valid points")
+        .check_v7_consensus_rules()
         .expect("the transaction follows the V7 rules that need no chain state");
 
     let fee = coin.value.zatoshis()
@@ -203,7 +205,9 @@ fn signed_transparent_v7_signs_the_zip_248_sighash() {
             .sum::<i64>();
     assert!(fee > 0);
     assert_eq!(
-        tx.value_pool_deltas().fee().map(u64::from),
+        tx.v7_value_pool_deltas()
+            .and_then(|deltas| deltas.fee())
+            .map(u64::from),
         u64::try_from(fee).ok(),
         "the stated fee is the value that the outputs leave",
     );
@@ -349,7 +353,8 @@ fn v7_coinbase_states_its_fields_and_follows_the_v7_rules() {
         assert!(tx.inputs().is_empty(), "{name}");
         assert_eq!(tx.expiry_height(), Some(height), "{name}");
         assert_eq!(tx.coinbase_height(), Some(height), "{name}");
-        tx.check_v7_consensus_rules().expect(name);
+        let typed = tx.decompress().expect(name);
+        typed.check_v7_consensus_rules().expect(name);
 
         let bundle = tx.coinbase_bundle().expect(name);
         assert_eq!(
@@ -369,8 +374,8 @@ fn v7_coinbase_states_its_fields_and_follows_the_v7_rules() {
         assert_eq!(bundle.coinbase_data(), coinbase.miner_data, "{name}");
         assert!(bundle.miner_signals().is_none(), "{name}");
         assert_eq!(
-            tx.value_pool_deltas()
-                .value_delta(BundleType::FEE)
+            tx.v7_value_pool_deltas()
+                .and_then(|deltas| deltas.value_delta(BundleType::FEE))
                 .map_or(0, i64::from),
             coinbase.transaction_fees.zatoshis(),
             "{name}"
@@ -390,7 +395,7 @@ fn v7_coinbase_states_its_fields_and_follows_the_v7_rules() {
         );
         assert_eq!(
             tx.ironwood_bundle()
-                .map_or(0, |bundle| -i64::from(*bundle.value_balance())),
+                .map_or(0, |bundle| -bundle.value_balance().zatoshis()),
             coinbase
                 .ironwood_outputs
                 .iter()
@@ -400,7 +405,7 @@ fn v7_coinbase_states_its_fields_and_follows_the_v7_rules() {
         );
         assert!(tx.sapling_bundle().is_none(), "{name}");
         assert!(tx.orchard_bundle().is_none(), "{name}");
-        assert!(decrypts_successfully(&tx, &network, height), "{name}");
+        assert!(decrypts_successfully(&typed, &network, height), "{name}");
 
         let round_trip: Transaction = tx
             .zcash_serialize_to_vec()

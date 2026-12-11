@@ -3867,7 +3867,10 @@ fn balanced_v7_tx(
         zebra_chain::transaction::LockTime::unlocked(),
         Height(1_000),
     );
-    let unbalanced: &TransactionData<Authorized> = &unbalanced;
+    let unbalanced: TransactionData<Authorized> = unbalanced
+        .decompress()
+        .expect("a transparent-only transaction has no point to reject")
+        .into_data();
     let fee = ZatBalance::from_u64(fee).unwrap();
     let deltas = ValuePoolDeltas::from_entries(
         [(BundleType::TRANSPARENT, fee), (BundleType::FEE, -fee)]

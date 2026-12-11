@@ -224,7 +224,7 @@ fn parallel_decode_zip244_and_v6_pools() {
         .collect();
     let sapling = transactions
         .iter()
-        .find_map(|tx| tx.sapling_bundle().cloned())
+        .find_map(|tx| tx.data().sapling_bundle().cloned())
         .unwrap();
     for pools in 0..8 {
         let transaction = zcash_primitives::transaction::TransactionData::from_parts_v6(
@@ -359,11 +359,11 @@ pub(crate) fn v7_transactions() -> Vec<Vec<u8>> {
         .collect();
     let transparent = v5
         .iter()
-        .find_map(|tx| tx.transparent_bundle().cloned())
+        .find_map(|tx| tx.data().transparent_bundle().cloned())
         .unwrap();
     let sapling = v5
         .iter()
-        .find_map(|tx| tx.sapling_bundle().cloned())
+        .find_map(|tx| tx.data().sapling_bundle().cloned())
         .unwrap();
     // Outputs and no inputs, so the bundle has no authorizing data.
     let outputs_only = Transaction::test_v6(
@@ -376,6 +376,7 @@ pub(crate) fn v7_transactions() -> Vec<Vec<u8>> {
         LockTime::unlocked(),
         Height(0),
     )
+    .data()
     .transparent_bundle()
     .cloned()
     .unwrap();
@@ -482,14 +483,18 @@ fn parallel_decode_v7_transactions() {
         assert!(scan_transaction(&mut scanned).is_none() || !scanned.is_empty());
         assert_parallel_decode_matches_serial(&malformed);
 
-        // The scan accepts this layout, but the canonical point decoder rejects it.
+        // The scan and the parser accept this layout, but the canonical point decoder rejects it.
         if let Some(cv_offset) = encoded.windows(cv.len()).position(|bytes| bytes == cv) {
             let mut malformed = bytes.clone();
             malformed[last + cv_offset..last + cv_offset + cv.len()].fill(0xff);
             let mut scanned = &malformed[last..];
             assert_eq!(scan_transaction(&mut scanned), Some(()));
             assert!(scanned.is_empty());
-            assert!(Block::zcash_deserialize(malformed.as_slice()).is_err());
+            let block = Block::zcash_deserialize(malformed.as_slice()).unwrap();
+            assert!(matches!(
+                block.transactions.last().unwrap().decompress(),
+                Err(crate::Error::InvalidPointEncoding(_))
+            ));
             assert_parallel_decode_matches_serial(&malformed);
             rejected_after_scan += 1;
         }
@@ -584,12 +589,17 @@ fn parallel_decode_large_transactions_keep_byte_prefix_bounds() {
         let mut malformed = bytes.clone();
         malformed[start] ^= 0xff;
         assert_parallel_decode_matches_serial(&malformed);
-        // The scanner accepts this layout, but the canonical point decoder rejects it.
+        // The scanner and the parser accept this layout, but the canonical point decoder
+        // rejects it.
         let mut malformed = bytes.clone();
         malformed[start + cv_offset..start + cv_offset + cv_bytes.len()].fill(0xff);
         let mut scanned = &malformed[start..];
         assert_eq!(scan_transaction(&mut scanned), Some(()));
-        assert!(Block::zcash_deserialize(malformed.as_slice()).is_err());
+        let block = Block::zcash_deserialize(malformed.as_slice()).unwrap();
+        assert!(matches!(
+            block.transactions[index].decompress(),
+            Err(crate::Error::InvalidPointEncoding(_))
+        ));
         assert_parallel_decode_matches_serial(&malformed);
         for offset in [4, transaction_bytes.len() / 2, transaction_bytes.len() - 1] {
             assert_parallel_decode_matches_serial(&bytes[..start + offset]);

@@ -19,7 +19,6 @@ use zcash_script::{
     script::{self, Evaluable as _},
     Opcode,
 };
-use zcash_transparent::bundle as zp_transparent;
 use zebra_chain::{
     parameters::{ConsensusBranchId, NetworkUpgrade},
     serialization::{sha256d, CompactSizeMessage, ZcashSerialize},
@@ -143,13 +142,40 @@ impl CachedFfiTransaction {
         pq_spent_outputs: Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
         nu: NetworkUpgrade,
     ) -> Result<Self, Error> {
-        let sighasher = SigHasher::new(
-            &transaction,
+        let decompressed = transaction.decompress()?;
+        Self::from_decompressed(
+            transaction,
+            decompressed,
+            all_previous_outputs,
+            pq_spent_outputs,
+            nu,
+        )
+    }
+
+    /// [`Self::new`], for a `transaction` that the caller already `decompressed`.
+    ///
+    /// # Panics
+    ///
+    /// If `decompressed` is not the decompression of `transaction`.
+    pub fn from_decompressed(
+        transaction: Arc<zebra_chain::transaction::Transaction>,
+        decompressed: zcash_primitives::transaction::Transaction,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
+        nu: NetworkUpgrade,
+    ) -> Result<Self, Error> {
+        assert_eq!(
+            decompressed.txid(),
+            transaction.compressed().txid(),
+            "decompressed transaction must come from the compressed one"
+        );
+        let sighasher = SigHasher::from_decompressed(
+            decompressed,
             nu,
             all_previous_outputs.clone(),
             pq_spent_outputs.clone(),
         )?;
-        // `SigHasher::new` has already rejected network upgrades without a consensus branch ID.
+        // `SigHasher` has already rejected network upgrades without a consensus branch ID.
         let branch_id = nu
             .branch_id()
             .ok_or(zebra_chain::Error::InvalidConsensusBranchId)?;
@@ -165,18 +191,20 @@ impl CachedFfiTransaction {
         // `is_valid` and `is_valid_pq` reject every input of a coinbase transaction, or of a
         // transaction whose spent outputs don't match its inputs, so there is no success to
         // commit to.
+        let input_count = cached.transaction.transparent_inputs().len();
+        let pq_input_count = cached.transaction.pq_transparent_inputs().len();
         let outputs_match = !cached.transaction.is_coinbase()
-            && cached.all_previous_outputs.len() == cached.vin().len()
-            && cached.pq_spent_outputs.len() == cached.pq_vin().len()
+            && cached.all_previous_outputs.len() == input_count
+            && cached.pq_spent_outputs.len() == pq_input_count
             && cached
-                .pq_vin()
-                .iter()
+                .transaction
+                .pq_spent_outpoints()
                 .zip(cached.pq_spent_outputs.iter())
-                .all(|(input, (outpoint, _))| spends_outpoint(input, outpoint));
-        if outputs_match && !cached.vin().is_empty() {
+                .all(|(spent, (outpoint, _))| spent == *outpoint);
+        if outputs_match && input_count > 0 {
             cached.context_digest = cached.digest_context(branch_id, InputKind::Legacy);
         }
-        if outputs_match && !cached.pq_vin().is_empty() {
+        if outputs_match && pq_input_count > 0 {
             cached.pq_context_digest = cached.digest_context(branch_id, InputKind::Pq);
         }
 
@@ -194,43 +222,11 @@ impl CachedFfiTransaction {
         all_previous_outputs: Arc<Vec<transparent::Output>>,
         nu: NetworkUpgrade,
     ) -> Result<Self, Error> {
-        if transaction
-            .transparent_bundle()
-            .is_some_and(|bundle| !bundle.pq_inputs().is_empty())
-        {
+        if transaction.pq_transparent_inputs().len() > 0 {
             return Err(Error::PqCoinsMissing);
         }
 
         Self::new(transaction, all_previous_outputs, Arc::new(Vec::new()), nu)
-    }
-
-    /// Returns the transparent inputs of this transaction, borrowed from the underlying
-    /// `zcash_primitives` transaction.
-    fn vin(&self) -> &[zp_transparent::TxIn<zp_transparent::Authorized>] {
-        self.transaction
-            .transparent_bundle()
-            .map(|bundle| bundle.vin())
-            .unwrap_or_default()
-    }
-
-    /// Returns the post-quantum (PQ) inputs of this transaction, borrowed from the underlying
-    /// `zcash_primitives` transaction.
-    fn pq_vin(&self) -> &[zp_transparent::pq::Input<zp_transparent::Authorized>] {
-        self.transaction
-            .transparent_bundle()
-            .map(|bundle| bundle.pq_inputs())
-            .unwrap_or_default()
-    }
-
-    /// Returns the number of transparent outputs of this transaction, read from the underlying
-    /// `zcash_primitives` transaction.
-    ///
-    /// `Transaction::outputs()` rebuilds and converts the whole output vector, which is far too
-    /// expensive for the per-signature-check sighash callback.
-    fn vout_len(&self) -> usize {
-        self.transaction
-            .transparent_bundle()
-            .map_or(0, |bundle| bundle.vout().len())
     }
 
     /// Returns the outputs from previous transactions that match each input in the transaction
@@ -360,14 +356,16 @@ impl CachedFfiTransaction {
             return Err(Error::TxCoinbase);
         }
 
-        let input = self.pq_vin().get(pq_input_index).ok_or(Error::TxIndex)?;
+        let mut inputs = self.transaction.pq_transparent_inputs();
+        let pq_input_count = inputs.len();
+        let input = inputs.nth(pq_input_index).ok_or(Error::TxIndex)?;
         let (_, coin) = self
             .pq_spent_outputs
             .get(pq_input_index)
-            .filter(|_| self.pq_spent_outputs.len() == self.pq_vin().len())
-            .filter(|(outpoint, _)| spends_outpoint(input, outpoint))
+            .filter(|_| self.pq_spent_outputs.len() == pq_input_count)
+            .filter(|(outpoint, _)| input.outpoint() == *outpoint)
             .ok_or(Error::TxIndex)?;
-        let spend = authenticate_pq_spend(&input.script_sig().0 .0, &coin.lock)?;
+        let spend = authenticate_pq_spend(input.script_sig, &coin.lock)?;
         let sighash = self
             .sighasher
             .v7_pq_input_sighash(pq_input_index)
@@ -381,7 +379,7 @@ impl CachedFfiTransaction {
             lock_time: CallbackTransactionSignatureChecker {
                 sighash: &no_sighash,
                 lock_time: i64::from(self.transaction.raw_lock_time()),
-                is_final: input.sequence() == u32::MAX,
+                is_final: input.sequence == u32::MAX,
             },
         };
         match pq::eval_script(&spend, &coin.lock.commitment, BONSAI_SIZES, &checker) {
@@ -401,7 +399,9 @@ impl CachedFfiTransaction {
         let previous_output = self
             .all_previous_outputs
             .get(input_index)
-            .filter(|_| self.all_previous_outputs.len() == self.vin().len())
+            .filter(|_| {
+                self.all_previous_outputs.len() == self.transaction.transparent_inputs().len()
+            })
             .ok_or(Error::TxIndex)?
             .clone();
 
@@ -414,17 +414,21 @@ impl CachedFfiTransaction {
         let flags = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
 
         let lock_time = self.transaction.raw_lock_time();
-        let txin = self.vin().get(input_index).ok_or(Error::TxIndex)?;
-        let is_final = txin.sequence() == u32::MAX;
+        let txin = self
+            .transaction
+            .transparent_inputs()
+            .nth(input_index)
+            .ok_or(Error::TxIndex)?;
+        let is_final = txin.sequence == u32::MAX;
 
-        if *txin.prevout() == zp_transparent::OutPoint::NULL {
+        if txin.has_null_prevout() {
             Err(Error::TxCoinbase)?;
         }
 
-        let signature_script: &[u8] = &txin.script_sig().0 .0;
+        let script = script::Raw::from_raw_parts(txin.script_sig.to_vec(), script_pub_key.to_vec());
 
-        let script =
-            script::Raw::from_raw_parts(signature_script.to_vec(), script_pub_key.to_vec());
+        // Outside the sighash callback, which runs once per signature check.
+        let output_count = self.transaction.transparent_output_count();
 
         // `Transaction::version` is also 7 for a pre-Overwinter transaction whose header says
         // 7, which is not a V7 transaction.
@@ -451,7 +455,7 @@ impl CachedFfiTransaction {
                 // `CheckSig` catches the exception to fail the script.
                 if self.transaction.version() >= 5
                     && hash_type.signed_outputs() == zcash_script::signature::SignedOutputs::Single
-                    && input_index >= self.vout_len()
+                    && input_index >= output_count
                 {
                     return None;
                 }
@@ -632,33 +636,19 @@ pub fn pq_sigop_count(
     tx: &zebra_chain::transaction::Transaction,
     pq_spent_outputs: &[(transparent::OutPoint, transparent::PqOutput)],
 ) -> u32 {
-    let Some(bundle) = tx.transparent_bundle() else {
-        return 0;
-    };
-    let inputs = bundle.pq_inputs();
-
-    let paired = inputs.len() == pq_spent_outputs.len()
-        && inputs
-            .iter()
+    let paired = tx.pq_transparent_inputs().len() == pq_spent_outputs.len()
+        && tx
+            .pq_transparent_inputs()
             .zip(pq_spent_outputs)
-            .all(|(input, (outpoint, _))| spends_outpoint(input, outpoint));
+            .all(|(input, (outpoint, _))| input.outpoint() == *outpoint);
     if tx.is_coinbase() || !paired {
         return 0;
     }
 
-    inputs
-        .iter()
+    tx.pq_transparent_inputs()
         .zip(pq_spent_outputs)
-        .map(|(input, (_, coin))| pq_script_sigop_count(&input.script_sig().0 .0, &coin.lock))
+        .map(|(input, (_, coin))| pq_script_sigop_count(input.script_sig, &coin.lock))
         .fold(0, u32::saturating_add)
-}
-
-/// Returns whether the PQ `input` spends `outpoint`.
-fn spends_outpoint(
-    input: &zp_transparent::pq::Input<zp_transparent::Authorized>,
-    outpoint: &transparent::OutPoint,
-) -> bool {
-    input.prevout().hash() == &outpoint.hash.0 && input.prevout().n() == outpoint.index
 }
 
 /// Trait for counting the number of transparent signature operations in the transparent inputs and

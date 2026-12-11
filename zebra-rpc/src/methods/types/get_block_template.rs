@@ -333,13 +333,16 @@ impl BlockTemplateResponse {
             .zip(&mempool_txs)
             .enumerate()
         {
-            template.depends = tx
-                .transaction
-                .transaction
-                .transparent_bundle()
-                .into_iter()
-                .flat_map(|bundle| bundle.prevouts())
-                .filter_map(|prevout| transaction_indices.get(prevout.hash()).copied())
+            // Legacy prevouts first, then PQ ones: a PQ input may spend an unmined PQ output.
+            let transaction = &tx.transaction.transaction;
+            template.depends = transaction
+                .transparent_inputs()
+                .chain(transaction.pq_transparent_inputs())
+                .filter_map(|input| {
+                    transaction_indices
+                        .get::<[u8; 32]>(input.prevout.hash().as_ref())
+                        .copied()
+                })
                 .collect();
             template.depends.sort_unstable();
             template.depends.dedup();

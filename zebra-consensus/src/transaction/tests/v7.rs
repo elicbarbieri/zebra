@@ -172,7 +172,10 @@ impl V7Parts {
         let transaction: Arc<Transaction> = bytes
             .zcash_deserialize_into()
             .expect("Zebra reads a transaction in the V7 format");
-        let library_verdict = transaction.check_v7_consensus_rules();
+        let library_verdict = transaction
+            .decompress()
+            .expect("the transaction has valid points")
+            .check_v7_consensus_rules();
 
         (transaction, library_verdict)
     }
@@ -240,6 +243,7 @@ fn sapling_bundle(balance: i64) -> Option<SaplingBundle> {
     let fixture = v5_transactions(Network::Mainnet.block_iter())
         .find(|tx| tx.sapling_outputs().next().is_some())
         .expect("Mainnet fixtures contain a V5 Sapling output");
+    let fixture = fixture.decompress().expect("a mined transaction");
     let bundle = fixture.sapling_bundle()?;
 
     sapling_crypto::Bundle::from_parts(
@@ -520,6 +524,7 @@ fn v7_is_a_valid_version_from_nu8() {
         assert_eq!(
             check_block_context_rules(
                 &transaction,
+                None,
                 &block,
                 &network,
                 &ShieldedPoolFreezes::builtin(&network)
@@ -953,8 +958,8 @@ async fn v7_transparent_delta_must_match_the_spent_values() {
     assert_eq!(transaction.version(), 7);
     assert_ne!(
         transaction
-            .value_pool_deltas()
-            .value_delta(BundleType::TRANSPARENT),
+            .v7_value_pool_deltas()
+            .and_then(|deltas| deltas.value_delta(BundleType::TRANSPARENT)),
         None,
         "the transaction states the fee that it takes from the transparent pool"
     );
@@ -1507,7 +1512,7 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected() {
                 "{name}, frozen from {freeze_height:?}",
             );
             assert_eq!(
-                check_block_context_rules(&transaction, &block, &network, &freezes),
+                check_block_context_rules(&transaction, None, &block, &network, &freezes),
                 Err(frozen),
                 "{name}, frozen from {freeze_height:?}",
             );
@@ -1517,6 +1522,7 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected() {
         assert_eq!(
             check_block_context_rules(
                 &transaction,
+                None,
                 &block,
                 &network,
                 &frozen_from(pool, after_nu8)
@@ -1533,7 +1539,7 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected() {
                 freezes.with_configured_height(other, CANOPY_HEIGHT)
             });
         assert_eq!(
-            check_block_context_rules(&transaction, &block, &network, &others_frozen),
+            check_block_context_rules(&transaction, None, &block, &network, &others_frozen),
             Ok(()),
             "{name}",
         );
@@ -1563,7 +1569,7 @@ async fn v7_transactions_in_a_frozen_pool_are_rejected() {
             freezes.with_configured_height(pool, CANOPY_HEIGHT)
         });
     assert_eq!(
-        check_block_context_rules(&transaction, &block, &network, &all_frozen),
+        check_block_context_rules(&transaction, None, &block, &network, &all_frozen),
         Ok(()),
     );
 }
@@ -1608,7 +1614,10 @@ async fn v7_zip233_nsm_removal_rules_and_activation() {
         -(REMOVAL as i64)
     );
     assert_eq!(
-        with_change.value_pool_deltas().fee().map(u64::from),
+        with_change
+            .v7_value_pool_deltas()
+            .and_then(|deltas| deltas.fee())
+            .map(u64::from),
         Some(FEE)
     );
     let known = utxos(&with_change, SPENT_VALUE, &lock_script);
@@ -1713,6 +1722,7 @@ fn zip248_burn_vectors_pass_the_shared_rules_from_nu8() {
         assert_eq!(
             check_common_consensus_rules(
                 &tx,
+                None,
                 NU8_HEIGHT,
                 NetworkUpgrade::Nu8,
                 &network,
@@ -1724,6 +1734,7 @@ fn zip248_burn_vectors_pass_the_shared_rules_from_nu8() {
         assert_eq!(
             check_common_consensus_rules(
                 &tx,
+                None,
                 NU7_HEIGHT,
                 NetworkUpgrade::Nu7,
                 &network,

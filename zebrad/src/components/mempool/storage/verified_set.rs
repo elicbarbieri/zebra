@@ -342,9 +342,7 @@ impl VerifiedSet {
     fn remove_outputs(&mut self, unmined_tx: &UnminedTx) {
         let tx = &unmined_tx.transaction;
 
-        let output_count = tx
-            .transparent_bundle()
-            .map_or(0, |bundle| bundle.vout().len() + bundle.pq_outputs().len());
+        let output_count = tx.transparent_output_count() + tx.pq_output_count();
         for index in 0..output_count {
             self.created_outputs
                 .remove(&transparent::OutPoint::from_usize(

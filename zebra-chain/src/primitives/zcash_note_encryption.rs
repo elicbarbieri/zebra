@@ -1,16 +1,17 @@
 //! Contains code that interfaces with the zcash_note_encryption crate from
 //! librustzcash.
 
-use std::ops::Deref;
+use zcash_primitives::transaction::Transaction;
 
 use crate::{
     block::Height,
     parameters::{Network, NetworkUpgrade},
-    transaction::Transaction,
 };
 
 /// Returns true if all Sapling, Orchard, or Ironwood outputs, if any, decrypt successfully
 /// with an all-zeroes outgoing viewing key.
+///
+/// Takes the decompressed transaction: trial decryption needs its curve points.
 pub fn decrypts_successfully(tx: &Transaction, network: &Network, height: Height) -> bool {
     let nu = NetworkUpgrade::current(network, height);
 
@@ -24,7 +25,7 @@ pub fn decrypts_successfully(tx: &Transaction, network: &Network, height: Height
         sapling_crypto::note_encryption::Zip212Enforcement::Off
     };
 
-    if let Some(bundle) = tx.inner().deref().sapling_bundle() {
+    if let Some(bundle) = tx.sapling_bundle() {
         for output in bundle.shielded_outputs().iter() {
             let recovery = sapling_crypto::note_encryption::try_sapling_output_recovery(
                 &null_sapling_ovk,
@@ -37,7 +38,7 @@ pub fn decrypts_successfully(tx: &Transaction, network: &Network, height: Height
         }
     }
 
-    if let Some(bundle) = tx.inner().deref().orchard_bundle() {
+    if let Some(bundle) = tx.orchard_bundle() {
         for act in bundle.actions() {
             if zcash_note_encryption::try_output_recovery_with_ovk(
                 &orchard::note_encryption::OrchardDomain::for_action(act),

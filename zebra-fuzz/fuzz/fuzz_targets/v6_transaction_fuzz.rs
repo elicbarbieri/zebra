@@ -75,4 +75,18 @@ fuzz_target!(|data: &[u8]| {
         serialized, serialized2,
         "round-trip re-encode mismatch — canonical-encoding disagreement (consensus-split vector)"
     );
+
+    // - Point rules run in `decompress()`, not at parse
+    // - Accepted points = canonical → typed tx recompresses byte-for-byte
+    if let Ok(decompressed) = tx.decompress() {
+        let recompressed = Transaction::from_decompressed(&decompressed)
+            .expect("decompress accepted a transaction that its own parser rejects");
+        assert_eq!(
+            recompressed.zcash_serialize_to_vec().expect(
+                "ZcashSerialize is infallible except for writer errors, and a Vec writer cannot fail",
+            ),
+            serialized,
+            "decompress changed the encoding — accepted a non-canonical point"
+        );
+    }
 });

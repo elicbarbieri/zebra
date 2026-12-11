@@ -1283,6 +1283,7 @@ fn a_coinbase_transaction_has_no_pq_inputs() {
     assert_eq!(
         check_common_consensus_rules(
             &coinbase,
+            None,
             NU8,
             NetworkUpgrade::Nu8,
             &network(),

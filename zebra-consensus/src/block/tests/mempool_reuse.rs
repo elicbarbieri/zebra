@@ -525,6 +525,7 @@ async fn misses_and_ineligible_metadata_use_ordinary_verification() {
         };
         assert!(tx::check_block_context_rules(
             &v4_spend,
+            None,
             &context,
             &network,
             &ShieldedPoolFreezes::builtin(&network)
@@ -1706,6 +1707,7 @@ fn transaction_verified_for_a_later_epoch_is_not_reused() {
     );
     assert!(tx::check_block_context_rules(
         &v4_spend,
+        None,
         &rules.block,
         &network,
         &ShieldedPoolFreezes::builtin(&network)

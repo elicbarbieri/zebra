@@ -43,6 +43,9 @@ fn extract_joinsplit_sources() -> Vec<JoinSplitSource> {
             let Some(sprout_bundle) = tx.sprout_bundle() else {
                 continue;
             };
+            let sprout_bundle = sprout_bundle
+                .to_bundle()
+                .expect("mined JoinSplits are valid");
 
             for joinsplit in &sprout_bundle.joinsplits {
                 sources.push(JoinSplitSource {
