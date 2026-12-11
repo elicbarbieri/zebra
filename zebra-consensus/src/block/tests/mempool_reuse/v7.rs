@@ -151,7 +151,10 @@ async fn v7_transaction_gets_the_same_verdict_with_and_without_the_mempools_veri
     entry.height = Some(Height(HEIGHT.0 - 1));
     let fee = entry.miner_fee;
     assert_eq!(
-        transaction.value_pool_deltas().fee().map(u64::from),
+        transaction
+            .v7_value_pool_deltas()
+            .and_then(|deltas| deltas.fee())
+            .map(u64::from),
         Some(u64::from(fee)),
         "the mempool's fee is the fee that the transaction states"
     );

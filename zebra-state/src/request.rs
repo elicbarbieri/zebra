@@ -662,12 +662,10 @@ impl SemanticallyVerifiedBlock {
 
         for transaction in transactions {
             bytes += size_of_val(transaction.as_ref());
-            if let Some(bundle) = transaction.transparent_bundle() {
-                bytes += size_of_val(bundle.vin())
-                    + size_of_val(bundle.vout())
-                    + size_of_val(bundle.pq_inputs())
-                    + size_of_val(bundle.pq_outputs());
-            }
+            // Each transparent input and output keeps its script in its own allocation.
+            bytes += (transaction.transparent_inputs().len()
+                + transaction.transparent_output_count())
+                * size_of::<Vec<u8>>();
         }
 
         bytes

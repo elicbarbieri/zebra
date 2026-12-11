@@ -1863,9 +1863,8 @@ impl Chain {
 
         // `new_outputs` can also contain unrelated outputs, which are ignored. Post-quantum
         // outputs follow the legacy outputs.
-        let output_count = block.block.transactions[location.index.as_usize()]
-            .transparent_bundle()
-            .map_or(0, |bundle| bundle.vout().len() + bundle.pq_outputs().len());
+        let transaction = &block.block.transactions[location.index.as_usize()];
+        let output_count = transaction.transparent_output_count() + transaction.pq_output_count();
         if usize::try_from(outpoint.index).ok()? >= output_count {
             return None;
         }

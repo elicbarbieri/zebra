@@ -28,8 +28,7 @@ use zebra_chain::{
         Network, NetworkUpgrade,
     },
     primitives::ed25519,
-    sapling::ValueCommitment,
-    transaction::{self, SerializedTransaction, Transaction, TxVersion, VerifiedUnminedTx},
+    transaction::{self, SerializedTransaction, Transaction, VerifiedUnminedTx},
     transparent::{OutPoint, Script, Utxo},
 };
 use zebra_consensus::error::TransactionError;
@@ -1015,9 +1014,7 @@ fn pq_output_objects(tx: &Transaction) -> Vec<PqOutput> {
     if tx.pq_output_count() == 0 {
         return Vec::new();
     }
-    let legacy_outputs = tx
-        .transparent_bundle()
-        .map_or(0, |bundle| bundle.vout().len());
+    let legacy_outputs = tx.transparent_output_count();
 
     tx.pq_outputs()
         .iter()
@@ -1083,9 +1080,9 @@ pub struct JoinSplit {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
 pub struct ShieldedSpend {
     /// Value commitment to the input note.
-    #[serde(with = "hex")]
-    #[getter(skip)]
-    cv: ValueCommitment,
+    #[serde(with = "crate::methods::hex_data::bytes")]
+    #[getter(copy)]
+    cv: [u8; 32],
     /// Merkle root of the Sapling note commitment tree.
     #[serde(with = "crate::methods::hex_data::bytes")]
     #[getter(copy)]
@@ -1108,21 +1105,12 @@ pub struct ShieldedSpend {
     spend_auth_sig: [u8; 64],
 }
 
-// We can't use `#[getter(copy)]` as upstream `sapling_crypto::note::ValueCommitment` is not `Copy`.
-impl ShieldedSpend {
-    /// The value commitment to the input note.
-    pub fn cv(&self) -> ValueCommitment {
-        self.cv.clone()
-    }
-}
-
 /// A Sapling output of a transaction.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, Getters, new)]
 pub struct ShieldedOutput {
     /// Value commitment to the input note.
-    #[serde(with = "hex")]
-    #[getter(skip)]
-    cv: ValueCommitment,
+    #[serde(with = "crate::methods::hex_data::bytes")]
+    cv: [u8; 32],
     /// The u-coordinate of the note commitment for the output note.
     #[serde(rename = "cmu", with = "crate::methods::hex_data::bytes")]
     cm_u: [u8; 32],
@@ -1138,14 +1126,6 @@ pub struct ShieldedOutput {
     /// A zero-knowledge proof using the Sapling Output circuit.
     #[serde(with = "crate::methods::hex_data::bytes")]
     proof: [u8; 192],
-}
-
-// We can't use `#[getter(copy)]` as upstream `sapling_crypto::note::ValueCommitment` is not `Copy`.
-impl ShieldedOutput {
-    /// The value commitment to the output note.
-    pub fn cv(&self) -> ValueCommitment {
-        self.cv.clone()
-    }
 }
 
 /// Object with Orchard-specific information.
@@ -1232,21 +1212,21 @@ pub struct OrchardAction {
 /// serves both. The caller supplies the pool's own value balance, since that is read from a
 /// separate field per pool.
 fn orchard_shaped_object(
-    bundle: Option<&::orchard::Bundle<::orchard::bundle::Authorized, ZatBalance>>,
+    bundle: Option<&transaction::OrchardBundle<'_>>,
     value_balance: Amount<NegativeAllowed>,
 ) -> Orchard {
     let actions = bundle
         .into_iter()
-        .flat_map(|bundle| bundle.actions().iter())
-        .map(|action| OrchardAction {
-            cv: action.cv_net().to_bytes(),
-            nullifier: action.nullifier().to_bytes(),
-            rk: action.rk().into(),
-            cm_x: action.cmx().to_bytes(),
-            ephemeral_key: action.encrypted_note().epk_bytes,
-            enc_ciphertext: action.encrypted_note().enc_ciphertext.0,
-            spend_auth_sig: action.authorization().into(),
-            out_ciphertext: action.encrypted_note().out_ciphertext,
+        .flat_map(|bundle| bundle.actions().iter().zip(bundle.spend_auth_sigs()))
+        .map(|(action, spend_auth_sig)| OrchardAction {
+            cv: *action.cv(),
+            nullifier: *action.nullifier(),
+            rk: *action.rk(),
+            cm_x: *action.cmx(),
+            ephemeral_key: *action.ephemeral_key(),
+            enc_ciphertext: *action.enc_ciphertext(),
+            spend_auth_sig: *spend_auth_sig,
+            out_ciphertext: *action.out_ciphertext(),
         })
         .collect();
 
@@ -1259,14 +1239,13 @@ fn orchard_shaped_object(
             OrchardFlags::new(flags.outputs_enabled(), flags.spends_enabled())
         }),
         anchor: bundle.map(|bundle| {
-            let mut anchor = bundle.anchor().to_bytes();
+            let mut anchor = *bundle.anchor();
             // Display order is reversed in the RPC output.
             anchor.reverse();
             anchor
         }),
-        proof: bundle.map(|bundle| bundle.authorization().proof().as_ref().to_vec()),
-        binding_sig: bundle
-            .map(|bundle| <[u8; 64]>::from(bundle.authorization().binding_signature())),
+        proof: bundle.map(|bundle| bundle.proof().to_vec()),
+        binding_sig: bundle.map(|bundle| *bundle.binding_sig()),
     }
 }
 
@@ -1331,6 +1310,13 @@ impl TransactionObject {
         let size = hex.as_ref().len().try_into().ok();
         let sapling_value_balance = tx.sapling_value_balance().sapling_amount();
         let overwintered = tx.is_overwintered();
+        // The transaction stores every field in wire order; the RPC renders 32-byte fields in
+        // display (reversed) order, matching zcashd.
+        let display_order = |bytes: &[u8; 32]| {
+            let mut bytes = *bytes;
+            bytes.reverse();
+            bytes
+        };
         Self {
             hex,
             height: if in_active_chain.unwrap_or_default() {
@@ -1403,105 +1389,72 @@ impl TransactionObject {
             pq_outputs: pq_output_objects(&tx),
             shielded_spends: tx
                 .sapling_spends()
-                .map(|spend| {
-                    let mut anchor = spend.anchor().to_bytes();
-                    anchor.reverse();
-
-                    let mut nullifier = spend.nullifier().0;
-                    nullifier.reverse();
-
-                    let mut rk: [u8; 32] = (*spend.rk()).into();
-                    rk.reverse();
-
-                    let spend_auth_sig: [u8; 64] = (*spend.spend_auth_sig()).into();
-
-                    ShieldedSpend {
-                        cv: ValueCommitment(spend.cv().clone()),
-                        anchor,
-                        nullifier,
-                        rk,
-                        proof: *spend.zkproof(),
-                        spend_auth_sig,
-                    }
+                .map(|spend| ShieldedSpend {
+                    cv: display_order(spend.cv),
+                    anchor: display_order(spend.anchor),
+                    nullifier: display_order(spend.nullifier),
+                    rk: display_order(spend.rk),
+                    proof: *spend.zkproof,
+                    spend_auth_sig: *spend.spend_auth_sig,
                 })
                 .collect(),
             shielded_outputs: tx
                 .sapling_outputs()
-                .map(|output| {
-                    let mut cm_u: [u8; 32] = output.cmu().to_bytes();
-                    cm_u.reverse();
-                    let mut ephemeral_key: [u8; 32] = output.ephemeral_key().0;
-                    ephemeral_key.reverse();
-                    let enc_ciphertext: [u8; 580] = *output.enc_ciphertext();
-                    let out_ciphertext: [u8; 80] = *output.out_ciphertext();
-
-                    ShieldedOutput {
-                        cv: ValueCommitment(output.cv().clone()),
-                        cm_u,
-                        ephemeral_key,
-                        enc_ciphertext,
-                        out_ciphertext,
-                        proof: *output.zkproof(),
-                    }
+                .map(|output| ShieldedOutput {
+                    cv: display_order(output.cv),
+                    cm_u: display_order(output.cmu),
+                    ephemeral_key: display_order(output.ephemeral_key),
+                    enc_ciphertext: *output.enc_ciphertext,
+                    out_ciphertext: *output.out_ciphertext,
+                    proof: *output.zkproof,
                 })
                 .collect(),
             joinsplits: tx
                 .sprout_joinsplit_descriptions()
                 .map(|joinsplit| {
-                    // `JsDescription` stores every field in wire order; the RPC renders the
-                    // 32-byte fields in display (reversed) order, matching zcashd.
-                    let display_order = |bytes: &[u8; 32]| {
-                        let mut bytes = *bytes;
-                        bytes.reverse();
-                        bytes
-                    };
+                    let vpub_old_amount = Amount::<NonNegative>::try_from(joinsplit.vpub_old())
+                        .expect("parsing checks that vpub_old is in the monetary range");
+                    let vpub_new_amount = Amount::<NonNegative>::try_from(joinsplit.vpub_new())
+                        .expect("parsing checks that vpub_new is in the monetary range");
 
-                    let (ephemeral_key, proof, ciphertexts) =
-                        transaction::sprout_joinsplit_key_proof_and_ciphertexts(joinsplit);
-
-                    let vpub_old = i64::from(joinsplit.vpub_old());
-                    let vpub_new = i64::from(joinsplit.vpub_new());
-                    let vpub_old_amount = Amount::<NonNegative>::try_from(vpub_old)
-                        .expect("vpub_old is a valid non-negative amount");
-                    let vpub_new_amount = Amount::<NonNegative>::try_from(vpub_new)
-                        .expect("vpub_new is a valid non-negative amount");
-
+                    // The proof and the ciphertexts are not reversed by `zcashd`.
                     JoinSplit {
                         old_public_value: Zec::from(vpub_old_amount).lossy_zec(),
-                        old_public_value_zat: vpub_old,
+                        old_public_value_zat: vpub_old_amount.zatoshis(),
                         new_public_value: Zec::from(vpub_new_amount).lossy_zec(),
-                        new_public_value_zat: vpub_new,
+                        new_public_value_zat: vpub_new_amount.zatoshis(),
                         anchor: display_order(joinsplit.anchor()),
                         nullifiers: joinsplit.nullifiers().iter().map(display_order).collect(),
                         commitments: joinsplit.commitments().iter().map(display_order).collect(),
-                        one_time_pubkey: display_order(&ephemeral_key),
+                        one_time_pubkey: display_order(joinsplit.ephemeral_key()),
                         random_seed: display_order(joinsplit.random_seed()),
                         macs: joinsplit.macs().iter().map(display_order).collect(),
-                        proof,
-                        ciphertexts: ciphertexts.iter().map(|c| c.to_vec()).collect(),
+                        proof: joinsplit.proof().as_bytes().to_vec(),
+                        ciphertexts: joinsplit
+                            .ciphertexts()
+                            .iter()
+                            .map(|ciphertext| ciphertext.to_vec())
+                            .collect(),
                     }
                 })
                 .collect(),
             value_balance: Some(Zec::from(sapling_value_balance).lossy_zec()),
             value_balance_zat: Some(sapling_value_balance.zatoshis()),
             orchard: Some(orchard_shaped_object(
-                tx.orchard_bundle(),
+                tx.orchard_bundle().as_ref(),
                 tx.orchard_value_balance().orchard_amount(),
             )),
             ironwood: tx.ironwood_bundle().map(|bundle| {
-                orchard_shaped_object(Some(bundle), tx.ironwood_value_balance().ironwood_amount())
+                orchard_shaped_object(Some(&bundle), tx.ironwood_value_balance().ironwood_amount())
             }),
-            binding_sig: tx.sapling_bundle().map(|b| {
-                let sig: [u8; 64] = b.authorization().binding_sig.into();
-                sig
-            }),
+            binding_sig: tx.sapling_bundle().map(|bundle| *bundle.binding_sig()),
             joinsplit_pub_key: tx.sprout_joinsplit_pub_key().map(|raw_key| {
                 // Display order is reversed in the RPC output.
                 let mut key: [u8; 32] = raw_key.into();
                 key.reverse();
                 key
             }),
-            joinsplit_sig: tx.sprout_bundle().map(|b| b.joinsplit_sig),
+            joinsplit_sig: tx.sprout_bundle().map(|bundle| *bundle.joinsplit_sig()),
             size,
             time: block_time,
             txid,
@@ -1521,8 +1474,8 @@ impl TransactionObject {
             block_hash,
             block_time,
             // Earlier versions don't encode the deltas that `zcash_primitives` derives for them.
-            value_pool_deltas: (tx.tx_version() == TxVersion::V7).then(|| {
-                tx.value_pool_deltas()
+            value_pool_deltas: tx.v7_value_pool_deltas().map(|deltas| {
+                deltas
                     .iter()
                     .map(|(bundle_type, (bundle_variant, value))| {
                         let (value, value_zat) = zec_and_zat(*value);
@@ -1535,7 +1488,7 @@ impl TransactionObject {
                     })
                     .collect()
             }),
-            coinbase: tx.coinbase_bundle().map(CoinbaseObject::from),
+            coinbase: tx.coinbase_bundle().as_ref().map(CoinbaseObject::from),
         }
     }
 
@@ -1731,9 +1684,11 @@ mod tests {
         transactions.push(sprout_7.zcash_deserialize_into().unwrap());
         assert_eq!(transactions.last().unwrap().version(), 7);
         // `zcash_primitives` derives deltas for these transactions.
-        assert!(transactions
-            .iter()
-            .any(|tx| !tx.value_pool_deltas().is_empty()));
+        assert!(transactions.iter().any(|tx| !tx
+            .decompress()
+            .unwrap()
+            .value_pool_deltas()
+            .is_empty()));
 
         for tx in &transactions {
             let json = serde_json::to_value(object(tx)).unwrap();
@@ -1927,12 +1882,12 @@ mod tests {
         assert_eq!(rendered.random_seed, reversed(joinsplit.random_seed()));
         assert_eq!(rendered.macs[0], reversed(&joinsplit.macs()[0]));
         assert_eq!(
-            rendered.old_public_value_zat,
-            i64::from(joinsplit.vpub_old())
+            u64::try_from(rendered.old_public_value_zat),
+            Ok(joinsplit.vpub_old())
         );
         assert_eq!(
-            rendered.new_public_value_zat,
-            i64::from(joinsplit.vpub_new())
+            u64::try_from(rendered.new_public_value_zat),
+            Ok(joinsplit.vpub_new())
         );
 
         // These two fields have no upstream accessor and are read back out of the wire encoding.
@@ -1976,7 +1931,10 @@ mod tests {
         // The proof variant is what selects the extraction path, so assert on it directly rather
         // than on the transaction version that implies it.
         assert!(
-            joinsplit.groth_proof_bytes().is_none(),
+            matches!(
+                joinsplit.proof(),
+                zcash_primitives::transaction::bytes::SproutProofBytes::Phgr(_)
+            ),
             "the fixture must exercise a PHGR13 proof, not a Groth16 one",
         );
 

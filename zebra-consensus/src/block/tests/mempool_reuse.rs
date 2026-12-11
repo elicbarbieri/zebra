@@ -521,7 +521,7 @@ async fn misses_and_ineligible_metadata_use_ordinary_verification() {
             time: block.header.time,
             network_upgrade: NetworkUpgrade::current(&network, height),
         };
-        assert!(tx::check_block_context_rules(&v4_spend, &context, &network).is_ok());
+        assert!(tx::check_block_context_rules(&v4_spend, None, &context, &network).is_ok());
     }
     let mut old_epoch = entry(v4_spend);
     old_epoch.height = Some(Height(0));
@@ -1679,7 +1679,7 @@ fn transaction_verified_for_a_later_epoch_is_not_reused() {
         NetworkUpgrade::current(&network, Height(4)),
         NetworkUpgrade::Nu6
     );
-    assert!(tx::check_block_context_rules(&v4_spend, &rules.block, &network).is_ok());
+    assert!(tx::check_block_context_rules(&v4_spend, None, &rules.block, &network).is_ok());
 
     // The mempool verified the spend on the tip at height 3, for height 4, in the next network
     // upgrade.

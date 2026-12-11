@@ -1,13 +1,20 @@
 //! Transactions and transaction-related structures.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 pub use zcash_primitives::transaction::TxVersion;
 
-use zcash_primitives::transaction::{self as zp_tx};
-use zcash_protocol::value::ZatBalance;
+use zcash_primitives::transaction::{
+    self as zp_tx,
+    bytes::{
+        BundleType, LegacyTransparentBundleBytes, SproutBundleBytes, SproutJoinSplitBytes,
+        TransactionBodyBytes, TransparentEffectsBytes, TransparentOutputBytes,
+        V7TransactionBodyBytes,
+    },
+};
 
 mod auth_digest;
+mod bundles;
 pub(crate) mod compat;
 mod hash;
 mod joinsplit;
@@ -31,7 +38,8 @@ mod tests;
 
 pub use crate::sapling::FieldNotPresent;
 pub use auth_digest::AuthDigest;
-pub use compat::{sprout_joinsplit_key_proof_and_ciphertexts, SPROUT_CIPHERTEXT_SIZE};
+pub use bundles::{OrchardBundle, SaplingBundle, SaplingOutput, SaplingSpend};
+pub use compat::TransparentInput;
 pub use hash::{Hash, WtxId};
 pub use joinsplit::JoinSplitData;
 pub use lock_time::LockTime;
@@ -55,27 +63,42 @@ use crate::{
     amount::{Amount, NegativeAllowed, NonNegative},
     block,
     parameters::NetworkUpgrade,
+    serialization::SerializationError,
     transparent,
     value_balance::ValueBalance,
     Error,
 };
 
-/// A Zcash transaction, wrapping `zcash_primitives::transaction::Transaction`.
-#[derive(Debug)]
-pub struct Transaction(pub(crate) zp_tx::Transaction);
-
-impl std::ops::Deref for Transaction {
-    type Target = zp_tx::TransactionData<zp_tx::Authorized>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
+/// A Zcash transaction, wrapping `zcash_primitives::transaction::CompressedTransaction`.
+///
+/// - Parse does no curve arithmetic: point rules are checked by [`Transaction::decompress`]
+/// - Everything else `zcash_primitives` rejects at parse is rejected here, so accessors can't fail
+/// - Equality = encoding equality, authorizing data included
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transaction(pub(crate) zp_tx::CompressedTransaction);
 
 impl Transaction {
-    /// Access the inner `zcash_primitives::transaction::Transaction`.
-    pub(crate) fn inner(&self) -> &zp_tx::Transaction {
+    /// Access the inner `zcash_primitives::transaction::CompressedTransaction`.
+    pub fn compressed(&self) -> &zp_tx::CompressedTransaction {
         &self.0
+    }
+
+    /// Converts to the typed `zcash_primitives` transaction, checking the point rules that
+    /// parsing defers.
+    ///
+    /// - Sapling: `cv` canonical & not small order, spend `rk` canonical
+    /// - Orchard/Ironwood: `cv_net` & `rk` canonical, `rk` != identity, `epk` canonical & != identity
+    /// - v1-v4 get the Canopy branch ID as a placeholder (not on the wire)
+    pub fn decompress(&self) -> Result<zp_tx::Transaction, Error> {
+        self.0
+            .clone()
+            .decompress(zcash_protocol::consensus::BranchId::Canopy)
+            .map_err(|error| Error::InvalidPointEncoding(Arc::new(error)))
+    }
+
+    /// Compresses a typed `zcash_primitives` transaction, running the parse-time checks.
+    pub fn from_decompressed(transaction: &zp_tx::Transaction) -> Result<Self, SerializationError> {
+        check(transaction.compress()?)
     }
 
     /// Returns the transaction version.
@@ -103,13 +126,11 @@ impl Transaction {
     }
 
     /// Get the network upgrade for this transaction, if any (V5+).
-    #[allow(unreachable_patterns)]
     pub fn network_upgrade(&self) -> Option<NetworkUpgrade> {
-        match self.tx_version() {
-            TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 => None,
-            // V5+ transactions embed the consensus branch ID
-            _ => compat::branch_id_to_network_upgrade(self.0.consensus_branch_id()),
-        }
+        // Only V5+ transactions encode a consensus branch ID.
+        self.0
+            .consensus_branch_id()
+            .and_then(compat::branch_id_to_network_upgrade)
     }
 
     /// Compute the sighash for this transaction.
@@ -118,15 +139,16 @@ impl Transaction {
     /// in PQ input order, see [`SigHasher::new`].
     ///
     /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID,
-    /// or if a V5 or later transaction isn't given one previous output for each transparent input
-    /// and one PQ coin for each PQ input. Also returns an error for the shielded sighash of a V7
+    /// if a V5 or later transaction isn't given one previous output for each transparent input
+    /// and one PQ coin for each PQ input, or if the transaction breaks a point rule
+    /// ([`Transaction::decompress`]). Also returns an error for the shielded sighash of a V7
     /// transaction, which has no shared one.
     pub fn sighash(
         &self,
         network_upgrade: NetworkUpgrade,
         hash_type: sighash::HashType,
-        all_previous_outputs: std::sync::Arc<Vec<transparent::Output>>,
-        pq_spent_outputs: std::sync::Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
         input_index_script_code: Option<(usize, Vec<u8>)>,
     ) -> Result<sighash::SigHash, Error> {
         if self.tx_version() == TxVersion::V7 && input_index_script_code.is_none() {
@@ -150,13 +172,14 @@ impl Transaction {
     /// in PQ input order, see [`SigHasher::new`].
     ///
     /// Returns an error if `network_upgrade` doesn't match the transaction's consensus branch ID,
-    /// or if a V5 or later transaction isn't given one previous output for each transparent input
-    /// and one PQ coin for each PQ input.
+    /// if a V5 or later transaction isn't given one previous output for each transparent input
+    /// and one PQ coin for each PQ input, or if the transaction breaks a point rule
+    /// ([`Transaction::decompress`]).
     pub fn sighasher(
         &self,
         network_upgrade: NetworkUpgrade,
-        all_previous_outputs: std::sync::Arc<Vec<transparent::Output>>,
-        pq_spent_outputs: std::sync::Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: Arc<Vec<(transparent::OutPoint, transparent::PqOutput)>>,
     ) -> Result<sighash::SigHasher, Error> {
         sighash::SigHasher::new(
             self,
@@ -178,17 +201,10 @@ impl Transaction {
         // number turns it on, as a legacy input's does. This lets a transaction with only
         // post-quantum inputs use a lock time.
         let has_sequence_number_enabling_lock_time = self
-            .inputs()
-            .iter()
-            .map(transparent::Input::sequence)
-            .chain(
-                self.0
-                    .transparent_bundle()
-                    .into_iter()
-                    .flat_map(|bundle| bundle.pq_inputs())
-                    .map(|input| input.sequence()),
-            )
-            .any(|seq| seq != u32::MAX);
+            .transparent_inputs()
+            .map(|input| input.sequence)
+            .chain(self.pq_transparent_inputs().map(|input| input.sequence))
+            .any(|sequence| sequence != u32::MAX);
 
         if has_sequence_number_enabling_lock_time {
             Some(lock_time)
@@ -233,45 +249,124 @@ impl Transaction {
         }
     }
 
+    /// The transparent bundle of a V1-V6 transaction.
+    fn legacy_transparent(&self) -> Option<&LegacyTransparentBundleBytes> {
+        match self.0.body() {
+            TransactionBodyBytes::Legacy(body) => Some(body.transparent()),
+            TransactionBodyBytes::V5(body) => Some(body.transparent()),
+            TransactionBodyBytes::V6(body) => Some(body.transparent()),
+            TransactionBodyBytes::V7(_) => None,
+        }
+    }
+
+    fn v7(&self) -> Option<&V7TransactionBodyBytes> {
+        self.0.body().as_v7()
+    }
+
+    /// The transparent inputs as encoded, without the post-quantum ones of a V7 transaction.
+    ///
+    /// Unlike [`Self::inputs`], this copies and converts nothing.
+    pub fn transparent_inputs(&self) -> impl ExactSizeIterator<Item = TransparentInput<'_>> + '_ {
+        let legacy = self.legacy_transparent();
+        let v7 = self
+            .v7()
+            .and_then(|body| Some((body.transparent()?, body.transparent_auth())));
+        let count = match (legacy, v7) {
+            (Some(bundle), _) => bundle.inputs().len(),
+            (None, Some((effects, _))) => effects.inputs().len(),
+            (None, None) => 0,
+        };
+
+        (0..count).map(move |index| match (legacy, v7) {
+            (Some(bundle), _) => {
+                let input = &bundle.inputs()[index];
+                TransparentInput {
+                    prevout: input.prevout(),
+                    script_sig: input.script_sig().as_bytes(),
+                    sequence: input.sequence(),
+                }
+            }
+            (None, Some((effects, auth))) => {
+                let input = &effects.inputs()[index];
+                let auth = auth.expect("parsing checks that V7 inputs have authorizing data");
+                TransparentInput {
+                    prevout: input.prevout(),
+                    script_sig: auth.inputs()[index].script_sig().as_bytes(),
+                    sequence: input.sequence(),
+                }
+            }
+            (None, None) => {
+                unreachable!("a transaction without a transparent bundle has no inputs")
+            }
+        })
+    }
+
+    /// The transparent outputs, without the post-quantum ones of a V7 transaction.
+    fn output_bytes(&self) -> &[TransparentOutputBytes] {
+        match (self.legacy_transparent(), self.v7()) {
+            (Some(bundle), _) => bundle.outputs(),
+            (None, Some(body)) => body.transparent().map_or(&[], |effects| effects.outputs()),
+            (None, None) => &[],
+        }
+    }
+
     /// Get the transparent inputs, converted to Zebra types.
     pub fn inputs(&self) -> Vec<transparent::Input> {
-        let bundle = self.0.transparent_bundle();
-        match bundle {
-            Some(b) => b
-                .vin()
-                .iter()
-                .map(|txin| {
-                    compat::txin_to_input(txin)
-                        .expect("librustzcash TxIn should be convertible to Zebra Input")
-                })
-                .collect(),
-            None => Vec::new(),
-        }
+        self.transparent_inputs()
+            .map(|input| {
+                compat::input_from_bytes(input)
+                    .expect("parsing checks the height of every null-prevout input")
+            })
+            .collect()
     }
 
     /// Get the transparent outputs, converted to Zebra types.
     pub fn outputs(&self) -> Vec<transparent::Output> {
-        let bundle = self.0.transparent_bundle();
-        match bundle {
-            Some(b) => b.vout().iter().map(compat::txout_to_output).collect(),
-            None => Vec::new(),
-        }
+        self.output_bytes()
+            .iter()
+            .map(|output| {
+                compat::output_from_bytes(output).expect("parsing checks every output value")
+            })
+            .collect()
     }
 
     /// Get the post-quantum inputs of a V7 transparent bundle, converted to Zebra types.
     ///
     /// Other transactions have no post-quantum inputs.
     pub fn pq_inputs(&self) -> Vec<transparent::PqInput> {
-        self.0
-            .transparent_bundle()
-            .map(|bundle| {
-                bundle
-                    .pq_inputs()
-                    .iter()
-                    .map(transparent::PqInput::from)
-                    .collect()
+        self.pq_transparent_inputs()
+            .map(|input| transparent::PqInput {
+                outpoint: input.outpoint(),
+                sequence: input.sequence,
+                unlock_script: transparent::Script::new(input.script_sig),
             })
-            .unwrap_or_default()
+            .collect()
+    }
+
+    fn v7_transparent(&self) -> Option<&TransparentEffectsBytes> {
+        self.v7().and_then(V7TransactionBodyBytes::transparent)
+    }
+
+    /// V7 post-quantum inputs as encoded, in PQ input order (no copy, unlike [`Self::pq_inputs`])
+    pub fn pq_transparent_inputs(
+        &self,
+    ) -> impl ExactSizeIterator<Item = TransparentInput<'_>> + '_ {
+        // No authorizing data = no inputs (`check_v7`)
+        let (inputs, auth) = self
+            .v7()
+            .and_then(|body| Some((body.transparent()?, body.transparent_auth()?)))
+            .map_or((&[][..], &[][..]), |(effects, auth)| {
+                (effects.pq_inputs(), auth.pq_inputs())
+            });
+
+        inputs
+            .iter()
+            .zip(auth)
+            .map(|(input, auth)| TransparentInput {
+                prevout: input.prevout(),
+                script_sig: auth.script_sig().as_bytes(),
+                sequence: input.sequence(),
+            })
     }
 
     /// Returns the outpoints spent by the post-quantum inputs of a V7 transparent bundle.
@@ -279,14 +374,7 @@ impl Transaction {
     /// Unlike [`Self::pq_inputs`], this doesn't copy the input scripts, which can each be
     /// 174,080 bytes.
     pub fn pq_spent_outpoints(&self) -> impl Iterator<Item = transparent::OutPoint> + '_ {
-        self.0
-            .transparent_bundle()
-            .into_iter()
-            .flat_map(|bundle| bundle.pq_inputs())
-            .map(|input| transparent::OutPoint {
-                hash: Hash(*input.prevout().hash()),
-                index: input.prevout().n(),
-            })
+        self.pq_transparent_inputs().map(|input| input.outpoint())
     }
 
     /// Returns the unlock scripts of the post-quantum inputs of a V7 transparent bundle, in PQ
@@ -295,20 +383,15 @@ impl Transaction {
     /// Unlike [`Self::pq_inputs`], this doesn't copy the scripts, which can each be 174,080
     /// bytes.
     pub fn pq_unlock_scripts(&self) -> impl Iterator<Item = &[u8]> + '_ {
-        self.0
-            .transparent_bundle()
-            .into_iter()
-            .flat_map(|bundle| bundle.pq_inputs())
-            .map(|input| input.script_sig().0 .0.as_slice())
+        self.pq_transparent_inputs().map(|input| input.script_sig)
     }
 
     /// Returns the number of post-quantum outputs of a V7 transparent bundle.
     ///
     /// Unlike [`Self::pq_outputs`], this doesn't convert the outputs.
     pub fn pq_output_count(&self) -> usize {
-        self.0
-            .transparent_bundle()
-            .map_or(0, |bundle| bundle.pq_outputs().len())
+        self.v7_transparent()
+            .map_or(0, |effects| effects.pq_outputs().len())
     }
 
     /// Get the post-quantum outputs of a V7 transparent bundle, converted to Zebra types.
@@ -316,16 +399,14 @@ impl Transaction {
     /// Post-quantum output `j` has the output index `self.outputs().len() + j`. Other
     /// transactions have no post-quantum outputs.
     pub fn pq_outputs(&self) -> Vec<transparent::PqOutput> {
-        self.0
-            .transparent_bundle()
-            .map(|bundle| {
-                bundle
-                    .pq_outputs()
-                    .iter()
-                    .map(transparent::PqOutput::from)
-                    .collect()
+        self.v7_transparent()
+            .into_iter()
+            .flat_map(|effects| effects.pq_outputs())
+            .map(|output| {
+                compat::pq_output_from_bytes(output)
+                    .expect("parsing checks every post-quantum output")
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     /// Returns `true` if this transaction has legacy or post-quantum transparent inputs.
@@ -333,9 +414,7 @@ impl Transaction {
     /// Reads the bundle's input counts directly: `inputs()` rebuilds and converts the whole
     /// input vector, which is wasteful when only the count is needed.
     pub fn has_transparent_inputs(&self) -> bool {
-        self.0
-            .transparent_bundle()
-            .is_some_and(|bundle| bundle.has_inputs())
+        self.transparent_inputs().len() > 0 || self.pq_transparent_inputs().len() > 0
     }
 
     /// Returns `true` if this transaction has legacy or post-quantum transparent outputs.
@@ -343,17 +422,20 @@ impl Transaction {
     /// Reads the bundle's output counts directly: `outputs()` rebuilds and converts the whole
     /// output vector, which is wasteful when only the count is needed.
     pub fn has_transparent_outputs(&self) -> bool {
-        self.0
-            .transparent_bundle()
-            .is_some_and(|bundle| !bundle.vout().is_empty() || !bundle.pq_outputs().is_empty())
+        !self.output_bytes().is_empty() || self.pq_output_count() > 0
+    }
+
+    /// Returns the number of transparent outputs, without the post-quantum ones.
+    pub fn transparent_output_count(&self) -> usize {
+        self.output_bytes().len()
     }
 
     /// Returns `true` if this transaction has post-quantum transparent inputs or outputs, which
     /// [`Self::inputs`], [`Self::outputs`] and the methods based on them leave out.
     pub fn has_pq_transparent_data(&self) -> bool {
-        self.0
-            .transparent_bundle()
-            .is_some_and(|bundle| bundle.has_pq())
+        self.v7_transparent().is_some_and(|effects| {
+            !effects.pq_inputs().is_empty() || !effects.pq_outputs().is_empty()
+        })
     }
 
     /// Returns `true` if this transaction has transparent inputs or outputs.
@@ -362,8 +444,37 @@ impl Transaction {
     }
 
     /// Returns `true` if this is a coinbase transaction.
+    ///
+    /// A V7 transaction is a coinbase transaction if and only if it has a coinbase bundle. An
+    /// earlier transaction is one if it has exactly one transparent input, with a null prevout.
     pub fn is_coinbase(&self) -> bool {
-        zp_tx::coinbase::is_coinbase(&*self.0)
+        match self.v7() {
+            Some(body) => body.coinbase().is_some(),
+            None => {
+                let mut inputs = self.transparent_inputs();
+                inputs.len() == 1
+                    && inputs
+                        .next()
+                        .is_some_and(|input| compat::is_null_prevout(input.prevout))
+            }
+        }
+    }
+
+    /// Returns the coinbase bundle of a V7 coinbase transaction.
+    pub fn coinbase_bundle(&self) -> Option<zp_tx::zip248::CoinbaseBundle> {
+        self.v7()?.coinbase().map(|bundle| {
+            bundle
+                .to_coinbase_bundle()
+                .expect("parsing checks the coinbase bundle")
+        })
+    }
+
+    /// Returns the value pool deltas that a V7 transaction encodes.
+    pub fn v7_value_pool_deltas(&self) -> Option<zp_tx::zip248::ValuePoolDeltas> {
+        self.v7().map(|body| {
+            body.to_value_pool_deltas()
+                .expect("parsing checks the value pool deltas")
+        })
     }
 
     /// Returns the block height that this transaction states as a coinbase transaction, if any.
@@ -383,15 +494,15 @@ impl Transaction {
     /// This does not check that the transaction is a valid coinbase transaction. It converts only
     /// the first input, because `inputs()` converts and copies them all.
     pub fn coinbase_height(&self) -> Option<block::Height> {
-        if self.tx_version() == TxVersion::V7 {
-            return self
-                .coinbase_bundle()
+        if let Some(body) = self.v7() {
+            return body
+                .coinbase()
                 .and_then(|bundle| block::Height::try_from(bundle.block_height()).ok());
         }
 
-        let first = self.0.transparent_bundle()?.vin().first()?;
+        let first = self.transparent_inputs().next()?;
 
-        match compat::txin_to_input(first)
+        match compat::input_from_bytes(first)
             .expect("parsing checks the height of every null-prevout input")
         {
             transparent::Input::Coinbase { height, .. } => Some(height),
@@ -420,14 +531,10 @@ impl Transaction {
     /// inputs. Such transactions are rejected by the verifier.
     pub fn is_valid_non_coinbase(&self) -> bool {
         !self.is_coinbase()
-            && self.transparent_bundle().is_none_or(|bundle| {
-                bundle
-                    .vin()
-                    .iter()
-                    .map(|txin| txin.prevout())
-                    .chain(bundle.pq_inputs().iter().map(|txin| txin.prevout()))
-                    .all(|prevout| *prevout != zcash_transparent::bundle::OutPoint::NULL)
-            })
+            && self
+                .transparent_inputs()
+                .chain(self.pq_transparent_inputs())
+                .all(|input| !input.has_null_prevout())
     }
 
     /// Returns the outpoints spent by this transaction's transparent inputs: those of its legacy
@@ -451,18 +558,13 @@ impl Transaction {
     ///
     /// Returns `None` for pre-V5 transactions (which don't have auth digests).
     pub fn auth_digest(&self) -> Option<AuthDigest> {
-        match self.tx_version() {
-            TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 => None,
-            _ => {
-                let hash = self.0.auth_commitment(&()).expect(
-                    "only the digests of unrecognized bundles can be missing, and Zebra \
-                     does not parse or build transactions that have them",
-                );
-                let bytes: &[u8] = hash.as_ref();
-                let digest_bytes: [u8; 32] = bytes.try_into().ok()?;
-                Some(AuthDigest(digest_bytes))
-            }
-        }
+        let hash = self.0.auth_commitment(&()).expect(
+            "only the digests of unrecognized bundles can be missing, and Zebra \
+             does not parse or build transactions that have them",
+        )?;
+        let digest_bytes: [u8; 32] = hash.as_bytes().try_into().ok()?;
+
+        Some(AuthDigest(digest_bytes))
     }
 
     /// Compute the unmined transaction ID for this transaction.
@@ -476,31 +578,34 @@ impl Transaction {
         }
     }
 
+    /// Returns the Sprout bundle of a V2-V4 transaction, if it has JoinSplits.
+    pub fn sprout_bundle(&self) -> Option<&SproutBundleBytes> {
+        self.0.body().as_legacy()?.sprout()
+    }
+
     /// Returns the number of JoinSplit descriptions in this transaction.
     pub fn joinsplit_count(&self) -> usize {
-        self.sprout_bundle().map_or(0, |b| b.joinsplits.len())
+        self.sprout_bundle()
+            .map_or(0, |bundle| bundle.joinsplits().len())
     }
 
     /// Returns `true` if this transaction has Sprout JoinSplit data.
     pub fn has_sprout_joinsplit_data(&self) -> bool {
-        self.0.sprout_bundle().is_some()
+        self.sprout_bundle().is_some()
     }
 
-    /// Iterate over the Sprout JoinSplit descriptions (librustzcash type).
+    /// Iterate over the Sprout JoinSplit descriptions, as encoded.
     pub fn sprout_joinsplit_descriptions(
         &self,
-    ) -> impl Iterator<Item = &zcash_primitives::transaction::components::sprout::JsDescription> + '_
-    {
+    ) -> impl Iterator<Item = &SproutJoinSplitBytes> + '_ {
         self.sprout_bundle()
             .into_iter()
-            .flat_map(|b| b.joinsplits.iter())
+            .flat_map(|bundle| bundle.joinsplits())
     }
 
     /// Access the Sprout nullifiers in this transaction.
     pub fn sprout_nullifiers(&self) -> impl Iterator<Item = crate::sprout::Nullifier> + '_ {
-        self.sprout_bundle()
-            .into_iter()
-            .flat_map(|b| b.joinsplits.iter())
+        self.sprout_joinsplit_descriptions()
             .flat_map(|js| js.nullifiers().iter().copied())
             .map(crate::sprout::Nullifier::from)
     }
@@ -509,28 +614,22 @@ impl Transaction {
     pub fn sprout_note_commitments(
         &self,
     ) -> impl Iterator<Item = crate::sprout::commitment::NoteCommitment> + '_ {
-        self.sprout_bundle()
-            .into_iter()
-            .flat_map(|b| b.joinsplits.iter())
+        self.sprout_joinsplit_descriptions()
             .flat_map(|js| js.commitments().iter().copied())
             .map(crate::sprout::commitment::NoteCommitment::from)
     }
 
     /// Returns vpub_old values (amounts entering the Sprout pool).
     pub fn output_values_to_sprout(&self) -> Vec<i64> {
-        self.sprout_bundle()
-            .into_iter()
-            .flat_map(|b| b.joinsplits.iter())
-            .map(|js| js.vpub_old().into())
+        self.sprout_joinsplit_descriptions()
+            .map(|js| sprout_value(js.vpub_old()))
             .collect()
     }
 
     /// Returns vpub_new values (amounts leaving the Sprout pool).
     pub fn input_values_from_sprout(&self) -> Vec<i64> {
-        self.sprout_bundle()
-            .into_iter()
-            .flat_map(|b| b.joinsplits.iter())
-            .map(|js| js.vpub_new().into())
+        self.sprout_joinsplit_descriptions()
+            .map(|js| sprout_value(js.vpub_new()))
             .collect()
     }
 
@@ -538,68 +637,63 @@ impl Transaction {
     pub fn sprout_joinsplit_pub_key(
         &self,
     ) -> Option<crate::primitives::ed25519::VerificationKeyBytes> {
-        self.sprout_bundle()
-            .map(|b| crate::primitives::ed25519::VerificationKeyBytes::from(b.joinsplit_pubkey))
+        self.sprout_bundle().map(|bundle| {
+            crate::primitives::ed25519::VerificationKeyBytes::from(*bundle.joinsplit_pubkey())
+        })
+    }
+
+    /// Returns the Sapling bundle, if this transaction has Sapling spends or outputs.
+    pub fn sapling_bundle(&self) -> Option<SaplingBundle<'_>> {
+        SaplingBundle::new(self.0.body()).expect("parsing checks the Sapling bundle")
     }
 
     /// Returns `true` if this transaction has Sapling shielded data.
     pub fn has_sapling_shielded_data(&self) -> bool {
-        self.0.sapling_bundle().is_some()
+        self.sapling_bundle().is_some()
     }
 
     /// Access the Sapling nullifiers in this transaction.
     pub fn sapling_nullifiers(&self) -> impl Iterator<Item = crate::sapling::Nullifier> + '_ {
-        self.sapling_bundle()
-            .into_iter()
-            .flat_map(|b| b.shielded_spends().iter())
-            .map(|spend| crate::sapling::Nullifier::from(spend.nullifier().0))
+        self.sapling_spends()
+            .map(|spend| crate::sapling::Nullifier::from(*spend.nullifier))
     }
 
-    /// Access the Sapling spend descriptions (librustzcash type).
-    ///
-    /// The spend description type uses `GrothProofBytes` for proofs and
-    /// `redjubjub::Signature<SpendAuth>` for auth sigs.
-    pub fn sapling_spends(
-        &self,
-    ) -> impl Iterator<
-        Item = &sapling_crypto::bundle::SpendDescription<sapling_crypto::bundle::Authorized>,
-    > + '_ {
+    /// Access the Sapling spend descriptions, as encoded.
+    pub fn sapling_spends(&self) -> impl Iterator<Item = SaplingSpend<'_>> + '_ {
         self.sapling_bundle()
             .into_iter()
-            .flat_map(|b| b.shielded_spends().iter())
+            .flat_map(|bundle| bundle.spends())
     }
 
     /// Returns the number of Sapling spends.
     pub fn sapling_spends_count(&self) -> usize {
         self.sapling_bundle()
-            .map_or(0, |b| b.shielded_spends().len())
+            .map_or(0, |bundle| bundle.spend_count())
     }
 
-    /// Access the Sapling output descriptions (librustzcash type).
-    pub fn sapling_outputs(
-        &self,
-    ) -> impl Iterator<
-        Item = &sapling_crypto::bundle::OutputDescription<sapling_crypto::bundle::GrothProofBytes>,
-    > + '_ {
+    /// Access the Sapling output descriptions, as encoded.
+    pub fn sapling_outputs(&self) -> impl Iterator<Item = SaplingOutput<'_>> + '_ {
         self.sapling_bundle()
             .into_iter()
-            .flat_map(|b| b.shielded_outputs().iter())
+            .flat_map(|bundle| bundle.outputs())
     }
 
     /// Access the Sapling note commitments in this transaction.
     pub fn sapling_note_commitments(
         &self,
     ) -> impl Iterator<Item = sapling_crypto::note::ExtractedNoteCommitment> + '_ {
-        self.sapling_outputs().map(|output| *output.cmu())
+        self.sapling_outputs().map(|output| {
+            sapling_crypto::note::ExtractedNoteCommitment::from_bytes(output.cmu)
+                .expect("parsing checks every Sapling note commitment")
+        })
     }
 
     /// Iterate over deduplicated Sapling anchors as zebra tree roots.
     pub fn sapling_anchors(&self) -> Vec<crate::sapling::tree::Root> {
         let mut seen = Vec::new();
         for spend in self.sapling_spends() {
-            let bytes = spend.anchor().to_bytes();
-            let root = crate::sapling::tree::Root::try_from(bytes)
-                .expect("sapling anchor from valid transaction should be a valid tree root");
+            let root = crate::sapling::tree::Root::try_from(*spend.anchor)
+                .expect("parsing checks every Sapling anchor");
             if !seen.contains(&root) {
                 seen.push(root);
             }
@@ -609,144 +703,124 @@ impl Transaction {
 
     /// Get the Sapling value balance.
     pub fn sapling_value_balance(&self) -> ValueBalance<NegativeAllowed> {
-        let balance = self
-            .sapling_bundle()
-            .map(|b| *b.value_balance())
-            .unwrap_or(ZatBalance::zero());
+        ValueBalance::from_sapling_amount(
+            self.sapling_bundle()
+                .map_or(Amount::zero(), |bundle| bundle.value_balance()),
+        )
+    }
 
-        let amount: Amount<NegativeAllowed> = Amount::try_from(i64::from(balance))
-            .expect("sapling value balance should be a valid Amount");
+    /// Returns the Orchard bundle, if this transaction has Orchard actions.
+    pub fn orchard_bundle(&self) -> Option<OrchardBundle<'_>> {
+        self.orchard_protocol_bundle(::orchard::ValuePool::Orchard)
+    }
 
-        ValueBalance::from_sapling_amount(amount)
+    fn orchard_protocol_bundle(&self, pool: ::orchard::ValuePool) -> Option<OrchardBundle<'_>> {
+        OrchardBundle::new(self.0.body(), self.0.consensus_branch_id(), pool)
+            .expect("parsing checks the Orchard and Ironwood bundles")
     }
 
     /// Returns `true` if this transaction has Orchard shielded data.
     pub fn has_orchard_shielded_data(&self) -> bool {
-        self.0.orchard_bundle().is_some()
+        self.orchard_bundle().is_some()
     }
 
     /// Access the Orchard nullifiers in this transaction.
     pub fn orchard_nullifiers(&self) -> impl Iterator<Item = crate::orchard::Nullifier> + '_ {
-        self.orchard_bundle()
-            .into_iter()
-            .flat_map(|b| b.actions().iter())
-            .map(|action| {
-                crate::orchard::Nullifier::try_from(action.nullifier().to_bytes())
-                    .expect("orchard nullifier from valid transaction")
-            })
+        self.orchard_actions().map(|action| {
+            crate::orchard::Nullifier::try_from(*action.nullifier())
+                .expect("parsing checks every Orchard nullifier")
+        })
     }
 
-    /// Access the Orchard actions (librustzcash type).
-    pub fn orchard_actions(
-        &self,
-    ) -> impl Iterator<
-        Item = &::orchard::Action<
-            <::orchard::bundle::Authorized as ::orchard::bundle::Authorization>::SpendAuth,
-        >,
-    > + '_ {
+    /// Access the Orchard actions, as encoded.
+    pub fn orchard_actions(&self) -> impl Iterator<Item = &zp_tx::bytes::OrchardActionBytes> + '_ {
         self.orchard_bundle()
             .into_iter()
-            .flat_map(|b| b.actions().iter())
+            .flat_map(|bundle| bundle.actions())
     }
 
     /// Access Orchard note commitments.
     pub fn orchard_note_commitments(
         &self,
     ) -> impl Iterator<Item = ::orchard::note::ExtractedNoteCommitment> + '_ {
-        self.orchard_actions().map(|action| *action.cmx())
+        self.orchard_actions().map(orchard_note_commitment)
     }
 
     /// Access the Orchard flags, if any.
     pub fn orchard_flags(&self) -> Option<::orchard::bundle::Flags> {
-        self.0.orchard_bundle().map(|b| *b.flags())
+        self.orchard_bundle().map(|bundle| bundle.flags())
     }
 
     /// Access the Orchard anchor as a zebra tree root, if any.
     pub fn orchard_anchor(&self) -> Option<crate::orchard::tree::Root> {
-        self.0.orchard_bundle().and_then(|b| {
-            let bytes = b.anchor().to_bytes();
-            crate::orchard::tree::Root::try_from(bytes).ok()
-        })
+        self.orchard_bundle()
+            .and_then(|bundle| crate::orchard::tree::Root::try_from(*bundle.anchor()).ok())
     }
 
     /// Get the Orchard value balance.
     pub fn orchard_value_balance(&self) -> ValueBalance<NegativeAllowed> {
-        let balance = self
-            .orchard_bundle()
-            .map(|b| *b.value_balance())
-            .unwrap_or(ZatBalance::zero());
-
-        let amount: Amount<NegativeAllowed> = Amount::try_from(i64::from(balance))
-            .expect("orchard value balance should be a valid Amount");
-
-        ValueBalance::from_orchard_amount(amount)
+        ValueBalance::from_orchard_amount(
+            self.orchard_bundle()
+                .map_or(Amount::zero(), |bundle| bundle.value_balance()),
+        )
     }
 
     // Ironwood (NU6.3 onward).
     //
-    // Ironwood reuses the Orchard action and proof system, so `zcash_primitives` models it with
-    // the same `orchard::Bundle` type, kept in a separate `ironwood_bundle` field. These
-    // accessors mirror the Orchard ones above, but convert into Zebra's type-distinct
-    // `crate::ironwood` newtypes so the two pools' nullifiers and note commitments can never be
-    // interchanged.
+    // Ironwood reuses the Orchard action and proof system, so its bundle has the Orchard bundle's
+    // shape. These accessors mirror the Orchard ones above, but convert into Zebra's
+    // type-distinct `crate::ironwood` newtypes so the two pools' nullifiers and note commitments
+    // can never be interchanged.
+
+    /// Returns the Ironwood bundle, if this transaction has Ironwood actions.
+    pub fn ironwood_bundle(&self) -> Option<OrchardBundle<'_>> {
+        self.orchard_protocol_bundle(::orchard::ValuePool::Ironwood)
+    }
 
     /// Returns `true` if this transaction has an Ironwood bundle.
     pub fn has_ironwood_shielded_data(&self) -> bool {
-        self.0.ironwood_bundle().is_some()
+        self.ironwood_bundle().is_some()
     }
 
     /// Access the Ironwood nullifiers in this transaction.
     pub fn ironwood_nullifiers(&self) -> impl Iterator<Item = crate::ironwood::Nullifier> + '_ {
         self.ironwood_actions().map(|action| {
-            let nullifier = crate::orchard::Nullifier::try_from(action.nullifier().to_bytes())
-                .expect("ironwood nullifier from valid transaction");
+            let nullifier = crate::orchard::Nullifier::try_from(*action.nullifier())
+                .expect("parsing checks every Ironwood nullifier");
             crate::ironwood::Nullifier::from(nullifier)
         })
     }
 
-    /// Access the Ironwood actions (librustzcash type).
-    pub fn ironwood_actions(
-        &self,
-    ) -> impl Iterator<
-        Item = &::orchard::Action<
-            <::orchard::bundle::Authorized as ::orchard::bundle::Authorization>::SpendAuth,
-        >,
-    > + '_ {
-        self.0
-            .ironwood_bundle()
+    /// Access the Ironwood actions, as encoded.
+    pub fn ironwood_actions(&self) -> impl Iterator<Item = &zp_tx::bytes::OrchardActionBytes> + '_ {
+        self.ironwood_bundle()
             .into_iter()
-            .flat_map(|b| b.actions().iter())
+            .flat_map(|bundle| bundle.actions())
     }
 
     /// Access Ironwood note commitments.
     pub fn ironwood_note_commitments(
         &self,
     ) -> impl Iterator<Item = ::orchard::note::ExtractedNoteCommitment> + '_ {
-        self.ironwood_actions().map(|action| *action.cmx())
+        self.ironwood_actions().map(orchard_note_commitment)
     }
 
     /// Access the Ironwood flags, if any.
     pub fn ironwood_flags(&self) -> Option<::orchard::bundle::Flags> {
-        self.0.ironwood_bundle().map(|b| *b.flags())
+        self.ironwood_bundle().map(|bundle| bundle.flags())
     }
 
     /// Access the Ironwood anchor as a zebra tree root, if any.
     pub fn ironwood_anchor(&self) -> Option<crate::orchard::tree::Root> {
-        self.0.ironwood_bundle().and_then(|b| {
-            let bytes = b.anchor().to_bytes();
-            crate::orchard::tree::Root::try_from(bytes).ok()
-        })
+        self.ironwood_bundle()
+            .and_then(|bundle| crate::orchard::tree::Root::try_from(*bundle.anchor()).ok())
     }
 
     /// Returns `true` unless this transaction has an Ironwood bundle that enables neither
     /// spends nor outputs.
     pub fn has_enough_ironwood_flags(&self) -> bool {
-        if !self.has_ironwood_shielded_data() {
-            return true;
-        }
-
         self.ironwood_flags()
-            .is_some_and(|flags| flags.spends_enabled() || flags.outputs_enabled())
+            .is_none_or(|flags| flags.spends_enabled() || flags.outputs_enabled())
     }
 
     /// Get the Ironwood value balance.
@@ -757,16 +831,17 @@ impl Transaction {
     ///
     /// <https://zebra.zfnd.org/dev/rfcs/0012-value-pools.html#definitions>
     pub fn ironwood_value_balance(&self) -> ValueBalance<NegativeAllowed> {
-        let balance = self
-            .0
-            .ironwood_bundle()
-            .map(|b| *b.value_balance())
-            .unwrap_or(ZatBalance::zero());
+        ValueBalance::from_ironwood_amount(
+            self.ironwood_bundle()
+                .map_or(Amount::zero(), |bundle| bundle.value_balance()),
+        )
+    }
 
-        let amount: Amount<NegativeAllowed> = Amount::try_from(i64::from(balance))
-            .expect("ironwood value balance should be a valid Amount");
-
-        ValueBalance::from_ironwood_amount(amount)
+    /// The ZIP 233 NSM value pool delta of a V7 transaction, zero if absent or before V7.
+    fn nsm_value_pool_delta(&self) -> i64 {
+        self.v7()
+            .and_then(|body| body.zec_value_pool_delta(BundleType::ZIP233_NSM))
+            .unwrap_or(0)
     }
 
     /// Get the ZIP 233 NSM value balance (`mValuePoolDeltas[NSMBundleId]`).
@@ -778,14 +853,8 @@ impl Transaction {
     ///
     /// [ZIP 233]: https://zips.z.cash/zip-0233
     pub fn nsm_value_balance(&self) -> ValueBalance<NegativeAllowed> {
-        let balance = self
-            .0
-            .value_pool_deltas()
-            .value_delta(zp_tx::zip248::BundleType::ZIP233_NSM)
-            .unwrap_or(ZatBalance::zero());
-
-        let amount: Amount<NegativeAllowed> = Amount::try_from(i64::from(balance))
-            .expect("NSM value balance should be a valid Amount");
+        let amount: Amount<NegativeAllowed> = Amount::try_from(self.nsm_value_pool_delta())
+            .expect("parsing checks the value pool deltas");
 
         ValueBalance::from_nsm_amount(amount)
     }
@@ -798,14 +867,8 @@ impl Transaction {
     ///
     /// [ZIP 233]: https://zips.z.cash/zip-0233
     pub fn zip233_amount(&self) -> Amount<NonNegative> {
-        self.0
-            .value_pool_deltas()
-            .zip233_amount()
-            .map(|amount| {
-                Amount::try_from(u64::from(amount))
-                    .expect("ZIP 233 amount from valid Zatoshis is a valid Amount")
-            })
-            .unwrap_or_else(Amount::zero)
+        // The delta is within the monetary range, so negating it can't overflow.
+        Amount::try_from(-self.nsm_value_pool_delta()).unwrap_or_else(|_| Amount::zero())
     }
 
     /// Returns `true` if the Orchard bundle's Halo2 proof has the canonical size for its
@@ -815,10 +878,8 @@ impl Transaction {
     /// data without affecting its validity (GHSA-jfw5-j458-pfv6). Bundles are deserialized
     /// leniently, so this is checked by the verifier rather than during parsing.
     pub fn orchard_proof_size_is_canonical(&self) -> bool {
-        self.0.orchard_bundle().is_none_or(|bundle| {
-            bundle.authorization().proof().as_ref().len()
-                == crate::orchard::shielded_data::expected_proof_size(bundle.actions().len())
-        })
+        self.orchard_bundle()
+            .is_none_or(|bundle| proof_size_is_canonical(&bundle))
     }
 
     /// Returns `true` if the Ironwood bundle's Halo2 proof has the canonical size for its
@@ -827,25 +888,18 @@ impl Transaction {
     /// See [`Self::orchard_proof_size_is_canonical`]; Ironwood reuses the Orchard circuit, so it
     /// has the same expected proof size.
     pub fn ironwood_proof_size_is_canonical(&self) -> bool {
-        self.0.ironwood_bundle().is_none_or(|bundle| {
-            bundle.authorization().proof().as_ref().len()
-                == crate::orchard::shielded_data::expected_proof_size(bundle.actions().len())
-        })
+        self.ironwood_bundle()
+            .is_none_or(|bundle| proof_size_is_canonical(&bundle))
     }
 
     /// Returns `true` if this transaction has shielded inputs.
     pub fn has_shielded_inputs(&self) -> bool {
         self.has_sprout_joinsplit_data()
-            || self
-                .sapling_bundle()
-                .is_some_and(|b| !b.shielded_spends().is_empty())
-            || self
-                .orchard_bundle()
-                .is_some_and(|b| b.flags().spends_enabled() && !b.actions().is_empty())
-            || self
-                .0
-                .ironwood_bundle()
-                .is_some_and(|b| b.flags().spends_enabled() && !b.actions().is_empty())
+            || self.sapling_spends_count() > 0
+            || [self.orchard_flags(), self.ironwood_flags()]
+                .into_iter()
+                .flatten()
+                .any(|flags| flags.spends_enabled())
     }
 
     /// Returns `true` if this transaction has shielded outputs.
@@ -853,14 +907,11 @@ impl Transaction {
         self.has_sprout_joinsplit_data()
             || self
                 .sapling_bundle()
-                .is_some_and(|b| !b.shielded_outputs().is_empty())
-            || self
-                .orchard_bundle()
-                .is_some_and(|b| b.flags().outputs_enabled() && !b.actions().is_empty())
-            || self
-                .0
-                .ironwood_bundle()
-                .is_some_and(|b| b.flags().outputs_enabled() && !b.actions().is_empty())
+                .is_some_and(|bundle| bundle.output_count() > 0)
+            || [self.orchard_flags(), self.ironwood_flags()]
+                .into_iter()
+                .flatten()
+                .any(|flags| flags.outputs_enabled())
     }
 
     /// Does this transaction have shielded inputs or outputs?
@@ -880,13 +931,8 @@ impl Transaction {
 
     /// Returns `true` if the Orchard flags are consistent.
     pub fn has_enough_orchard_flags(&self) -> bool {
-        match self.0.orchard_bundle() {
-            Some(bundle) => {
-                let flags = bundle.flags();
-                flags.spends_enabled() || flags.outputs_enabled()
-            }
-            None => true,
-        }
+        self.orchard_flags()
+            .is_none_or(|flags| flags.spends_enabled() || flags.outputs_enabled())
     }
 
     /// Return the transparent value balance,
@@ -954,19 +1000,18 @@ impl Transaction {
     /// Return the sprout value balance.
     ///
     /// Errors when the aggregate JoinSplit value balance (or any prefix of it, matching the
-    /// pre-refactor fold) leaves the valid monetary range. Aggregated here because
-    /// `zcash_primitives` collapses that case to `None`, conflating it with "no Sprout
-    /// bundle". The net-sum bound matches zcashd from Canopy onward, where `vpub_old` is
-    /// always zero; pre-Canopy heights are checkpointed.
+    /// pre-refactor fold) leaves the valid monetary range. The net-sum bound matches zcashd
+    /// from Canopy onward, where `vpub_old` is always zero; pre-Canopy heights are
+    /// checkpointed.
     pub fn sprout_value_balance(
         &self,
     ) -> Result<ValueBalance<NegativeAllowed>, crate::value_balance::ValueBalanceError> {
         let total = self
             .sprout_joinsplit_descriptions()
             .try_fold(Amount::<NegativeAllowed>::zero(), |total, js| {
-                // Not `js.net_value()`: its `expect` trusts upstream parse bounds. The
-                // subtraction can't overflow `i64`, each `vpub` is at most `MAX_MONEY`.
-                let net = Amount::try_from(i64::from(js.vpub_new()) - i64::from(js.vpub_old()))?;
+                // The subtraction can't overflow `i64`, each `vpub` is at most `MAX_MONEY`.
+                let net =
+                    Amount::try_from(sprout_value(js.vpub_new()) - sprout_value(js.vpub_old()))?;
                 total + net
             })
             .map_err(crate::value_balance::ValueBalanceError::Sprout)?;
@@ -1020,13 +1065,22 @@ impl Transaction {
     }
 }
 
-impl PartialEq for Transaction {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.txid() == other.0.txid()
-    }
+/// A JoinSplit's `vpub_old` or `vpub_new`, in zatoshis.
+fn sprout_value(vpub: u64) -> i64 {
+    i64::try_from(vpub).expect("parsing checks that JoinSplit values are in the monetary range")
 }
 
-impl Eq for Transaction {}
+fn orchard_note_commitment(
+    action: &zp_tx::bytes::OrchardActionBytes,
+) -> ::orchard::note::ExtractedNoteCommitment {
+    ::orchard::note::ExtractedNoteCommitment::from_bytes(action.cmx())
+        .expect("parsing checks every Orchard and Ironwood note commitment")
+}
+
+fn proof_size_is_canonical(bundle: &OrchardBundle<'_>) -> bool {
+    bundle.proof().len()
+        == crate::orchard::shielded_data::expected_proof_size(bundle.actions().len())
+}
 
 impl std::fmt::Display for Transaction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1046,8 +1100,8 @@ impl std::fmt::Display for Transaction {
             fmter.field("expiry_height", &expiry_height);
         }
 
-        fmter.field("transparent_inputs", &self.inputs().len());
-        fmter.field("transparent_outputs", &self.outputs().len());
+        fmter.field("transparent_inputs", &self.transparent_inputs().len());
+        fmter.field("transparent_outputs", &self.output_bytes().len());
         fmter.field("sprout_joinsplits", &self.joinsplit_count());
         fmter.field("sapling_spends", &self.sapling_spends_count());
         fmter.field("sapling_outputs", &self.sapling_outputs().count());
@@ -1103,44 +1157,34 @@ impl crate::serialization::ZcashSerialize for Transaction {
     }
 }
 
+impl crate::serialization::ZcashSerialize for zp_tx::Transaction {
+    fn zcash_serialize<W: std::io::Write>(&self, writer: W) -> Result<(), std::io::Error> {
+        self.write(writer)
+    }
+}
+
 impl crate::serialization::ZcashDeserializeWithContext<zcash_protocol::consensus::BranchId>
     for Transaction
 {
-    /// Deserialize a transaction with a known consensus branch ID.
+    /// Deserialize a transaction.
     ///
-    /// Runs the same parse-time consensus checks as
-    /// [`Transaction::zcash_deserialize`](crate::serialization::ZcashDeserialize::zcash_deserialize).
+    /// Same as [`Transaction::zcash_deserialize`](crate::serialization::ZcashDeserialize::zcash_deserialize):
+    /// the encoding is kept as it is, and a V1-V4 transaction doesn't encode a branch ID to store.
     fn zcash_deserialize_with_context<R: std::io::Read>(
         reader: R,
-        &branch_id: &zcash_protocol::consensus::BranchId,
-    ) -> Result<Self, crate::serialization::SerializationError> {
-        deserialize_and_check(reader, branch_id)
+        _branch_id: &zcash_protocol::consensus::BranchId,
+    ) -> Result<Self, SerializationError> {
+        deserialize_and_check(reader)
     }
 }
 
 impl crate::serialization::ZcashDeserialize for Transaction {
-    /// Deserialize a transaction without network context.
+    /// Deserialize a transaction, without curve arithmetic.
     ///
-    /// # Branch ID handling
-    ///
-    /// - **V5+ transactions**: the consensus branch ID is read from the wire. Correct.
-    /// - **V1-V4 transactions**: the branch ID is NOT on the wire, so a default
-    ///   (`BranchId::Canopy`) is stored.  This does not affect parsing or txid
-    ///   computation, but the stored `consensus_branch_id` field will be wrong for
-    ///   transactions mined before Canopy.  Use
-    ///   `ZcashDeserializeWithContext<BranchId>` when the correct branch ID is known.
-    ///
-    /// # Callers
-    ///
-    /// Prefer `ZcashDeserializeWithContext<BranchId>` when the correct branch ID is
-    /// known.  This context-free impl exists for:
-    /// - Block deserialization (branch ID is corrected afterward)
-    /// - Network message parsing and RPC (transactions are re-validated with the
-    ///   correct branch ID before sighash computation)
-    fn zcash_deserialize<R: std::io::Read>(
-        reader: R,
-    ) -> Result<Self, crate::serialization::SerializationError> {
-        deserialize_and_check(reader, zcash_protocol::consensus::BranchId::Canopy)
+    /// Runs the parse-time consensus checks. Point rules are left to
+    /// [`Transaction::decompress`].
+    fn zcash_deserialize<R: std::io::Read>(reader: R) -> Result<Self, SerializationError> {
+        deserialize_and_check(reader)
     }
 }
 
@@ -1154,12 +1198,10 @@ impl crate::serialization::ZcashDeserialize for Transaction {
 fn read_v7_bytes<R: std::io::Read>(
     header: [u8; 4],
     mut reader: R,
-) -> Result<Vec<u8>, crate::serialization::SerializationError> {
+) -> Result<Vec<u8>, SerializationError> {
     use std::io::Read as _;
 
-    use crate::serialization::{
-        CompactSizeMessage, SerializationError, ZcashDeserialize as _, ZcashSerialize as _,
-    };
+    use crate::serialization::{CompactSizeMessage, ZcashDeserialize as _, ZcashSerialize as _};
 
     /// The number of bundle types in the ZIP 248 registry.
     const BUNDLE_TYPES: usize = 7;
@@ -1205,13 +1247,9 @@ fn read_v7_bytes<R: std::io::Read>(
     Ok(bytes)
 }
 
-/// Parses a transaction and runs the parse-time consensus checks that `zcash_primitives`
-/// does not enforce. Both deserialization impls go through this function, so a transaction
-/// cannot reach a [`Transaction`] value without passing the checks.
-fn deserialize_and_check<R: std::io::Read>(
-    reader: R,
-    branch_id: zcash_protocol::consensus::BranchId,
-) -> Result<Transaction, crate::serialization::SerializationError> {
+/// Parses a transaction and runs the parse-time checks. Both deserialization impls go through
+/// this function, so a transaction cannot reach a [`Transaction`] value without passing them.
+fn deserialize_and_check<R: std::io::Read>(reader: R) -> Result<Transaction, SerializationError> {
     use std::io::Read as _;
 
     /// The header of a V7 transaction: version 7 with the `fOverwintered` bit set.
@@ -1223,10 +1261,29 @@ fn deserialize_and_check<R: std::io::Read>(
     let mut header = [0u8; 4];
     limited.read_exact(&mut header)?;
     let inner = if header == V7_HEADER {
-        zp_tx::Transaction::read(&read_v7_bytes(header, limited)?[..], branch_id)?
+        zp_tx::CompressedTransaction::read(&read_v7_bytes(header, limited)?[..])?
     } else {
-        zp_tx::Transaction::read((&header[..]).chain(limited), branch_id)?
+        zp_tx::CompressedTransaction::read((&header[..]).chain(limited))?
     };
+
+    check(inner)
+}
+
+/// Runs the parse-time checks on a transaction's encoding.
+///
+/// - Zebra's own parse-time consensus rules
+/// - What the typed `zcash_primitives` parse rejects, except point rules (no curve arithmetic)
+/// - Establishes every invariant the accessors of [`Transaction`] `expect`
+fn check(inner: zp_tx::CompressedTransaction) -> Result<Transaction, SerializationError> {
+    let parse = SerializationError::Parse;
+    let version = inner.version();
+    let body = inner.body();
+
+    let branch_id = inner.consensus_branch_id();
+    if inner.raw_consensus_branch_id().is_some() && branch_id.is_none() {
+        return Err(parse("unknown consensus branch ID"));
+    }
+    let network_upgrade = branch_id.and_then(compat::branch_id_to_network_upgrade);
 
     // # Consensus
     //
@@ -1247,49 +1304,61 @@ fn deserialize_and_check<R: std::io::Read>(
     // <https://zips.z.cash/zip-0229#consensus-rules>
     //
     // Together, these rules exclude pre-NU6.3 branch IDs from V6 transactions.
-    // Older branch IDs select Orchard bundle versions that the V6 writer rejects.
-    // Reject them here so every successfully parsed transaction can be serialized.
-    if inner.version() == TxVersion::V6
-        && compat::branch_id_to_network_upgrade(inner.consensus_branch_id())
-            .is_none_or(|network_upgrade| network_upgrade < NetworkUpgrade::Nu6_3)
+    // Older branch IDs select Orchard bundle versions that the V6 format can't encode.
+    if version == TxVersion::V6
+        && network_upgrade.is_none_or(|network_upgrade| network_upgrade < NetworkUpgrade::Nu6_3)
     {
-        return Err(crate::serialization::SerializationError::Parse(
+        return Err(parse(
             "v6 transaction must have a NU6.3 or later consensus branch ID",
         ));
     }
 
     // V7 is introduced at NU8, so the same rules exclude earlier branch IDs.
-    if inner.version() == TxVersion::V7
-        && compat::branch_id_to_network_upgrade(inner.consensus_branch_id())
-            .is_none_or(|network_upgrade| network_upgrade < NetworkUpgrade::Nu8)
+    if version == TxVersion::V7
+        && network_upgrade.is_none_or(|network_upgrade| network_upgrade < NetworkUpgrade::Nu8)
     {
-        return Err(crate::serialization::SerializationError::Parse(
+        return Err(parse(
             "v7 transaction must have a NU8 or later consensus branch ID",
         ));
     }
 
-    // `zcash_primitives` reads signatures with an unknown sighash version, but can't write them.
-    // They are invalid, and every successfully parsed transaction must be serializable.
-    if !inner.uninterpreted_bundles().is_empty() {
-        return Err(crate::serialization::SerializationError::Parse(
-            "v7 transaction has an unsupported bundle or sighash version",
-        ));
+    if let Some(body) = body.as_v7() {
+        check_v7(body)?;
+    }
+
+    let transaction = Transaction(inner);
+
+    for output in transaction.output_bytes() {
+        compat::output_from_bytes(output)?;
     }
 
     // Validate coinbase inputs: the script length must be in bounds and the height
     // encoding must parse correctly. zcash_primitives accepts raw bytes without
     // validating either, so we validate explicitly here to preserve Zebra's
     // parse-time checks.
-    if let Some(bundle) = inner.transparent_bundle() {
-        for txin in bundle.vin() {
-            if *txin.prevout() == zcash_transparent::bundle::OutPoint::NULL {
-                let script_bytes = &txin.script_sig().0 .0;
-                // The genesis coinbase predates BIP-34: its 77-byte script has no height
-                // prefix, so skip the height parse, matching `compat::txin_to_input`.
-                if script_bytes.as_slice() != transparent::serialize::GENESIS_COINBASE_SCRIPT_SIG {
-                    transparent::serialize::parse_coinbase_height(script_bytes)?;
-                }
-            }
+    for input in transaction.transparent_inputs() {
+        compat::input_from_bytes(input)?;
+    }
+
+    for joinsplit in transaction.sprout_joinsplit_descriptions() {
+        for vpub in [joinsplit.vpub_old(), joinsplit.vpub_new()] {
+            Amount::<NonNegative>::try_from(vpub)
+                .map_err(|_| parse("JoinSplit value out of range"))?;
+        }
+    }
+
+    let sapling = SaplingBundle::new(transaction.0.body()).map_err(malformed)?;
+    if let Some(sapling) = &sapling {
+        sapling.check().map_err(malformed)?;
+    }
+    for pool in [
+        ::orchard::ValuePool::Orchard,
+        ::orchard::ValuePool::Ironwood,
+    ] {
+        if let Some(bundle) =
+            OrchardBundle::new(transaction.0.body(), branch_id, pool).map_err(malformed)?
+        {
+            bundle.check().map_err(malformed)?;
         }
     }
 
@@ -1303,23 +1372,76 @@ fn deserialize_and_check<R: std::io::Read>(
     // Zebra's parse-time rejection (GHSA-rgwx-8r98-p34c). Upstream decodes spend descriptions
     // one at a time rather than pre-allocating from the claimed count, so a rejected
     // transaction cannot force an outsized allocation before reaching this check.
-    if zp_tx::coinbase::is_coinbase(&*inner)
-        && inner
-            .sapling_bundle()
-            .is_some_and(|bundle| !bundle.shielded_spends().is_empty())
+    if transaction.is_coinbase() && sapling.is_some_and(|sapling| sapling.spend_count() > 0) {
+        return Err(parse("coinbase transaction must not have Sapling spends"));
+    }
+
+    Ok(transaction)
+}
+
+/// The error of an encoding that the typed `zcash_primitives` parse rejects as invalid data.
+fn malformed(message: bundles::Malformed) -> SerializationError {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message).into()
+}
+
+/// The parse-time checks of a V7 transaction's bundle maps.
+fn check_v7(body: &V7TransactionBodyBytes) -> Result<(), SerializationError> {
+    let parse = SerializationError::Parse;
+    const UNSUPPORTED: &str = "v7 transaction has an unsupported bundle or sighash version";
+
+    // `zcash_primitives` reads bundles and signatures of an unknown kind, but the typed
+    // transaction can't hold them. They are invalid until a network upgrade defines them.
+    if body.opaque_effect_bundles().next().is_some() || body.opaque_auth_bundles().next().is_some()
     {
-        return Err(crate::serialization::SerializationError::Parse(
-            "coinbase transaction must not have Sapling spends",
+        return Err(parse(UNSUPPORTED));
+    }
+    bundles::check_v7_sighash_info(body).map_err(parse)?;
+
+    if body
+        .auth_bundles()
+        .iter()
+        .any(|auth| auth.bundle_type() == BundleType::COINBASE)
+    {
+        return Err(parse("v7 coinbase bundle has authorizing data"));
+    }
+
+    body.to_value_pool_deltas()
+        .map_err(|_| parse("v7 value pool delta out of range"))?;
+    if let Some(coinbase) = body.coinbase() {
+        coinbase.to_coinbase_bundle()?;
+    }
+
+    if let Some(effects) = body.transparent() {
+        let (inputs, pq_inputs) = (effects.inputs().len(), effects.pq_inputs().len());
+        let auth_counts = body
+            .transparent_auth()
+            .map(|auth| (auth.inputs().len(), auth.pq_inputs().len()));
+        // Authorizing data exactly when there are inputs, one entry per input.
+        if auth_counts != (inputs + pq_inputs > 0).then_some((inputs, pq_inputs)) {
+            return Err(parse(
+                "v7 transparent authorizing data does not match its inputs",
+            ));
+        }
+
+        if effects
+            .pq_inputs()
+            .iter()
+            .any(|input| compat::is_null_prevout(input.prevout()))
+        {
+            return Err(parse("v7 post-quantum input has a null prevout"));
+        }
+        for output in effects.pq_outputs() {
+            zcash_transparent::bundle::pq::Output::<zcash_protocol::value::Zatoshis>::try_from(
+                output.clone(),
+            )?;
+        }
+    } else if body.transparent_auth().is_some() {
+        return Err(parse(
+            "v7 transparent authorizing data does not match its inputs",
         ));
     }
 
-    Ok(Transaction(inner))
-}
-
-impl Clone for Transaction {
-    fn clone(&self) -> Self {
-        Transaction(self.0.clone())
-    }
+    Ok(())
 }
 
 // Human-readable Serialize for tests and snapshots.
@@ -1407,6 +1529,26 @@ impl serde::Serialize for Transaction {
 
 #[cfg(any(test, feature = "proptest-impl"))]
 impl Transaction {
+    /// Compresses transaction data, for tests.
+    ///
+    /// Skips the parse-time checks, so tests can build what parsing rejects. The accessors of
+    /// such a transaction can panic.
+    pub(crate) fn from_data(data: zp_tx::TransactionData<zp_tx::Authorized>) -> Self {
+        let transaction = data.freeze().expect("test transaction data has a txid");
+        Self(
+            transaction
+                .compress()
+                .expect("test transaction data has an encoding"),
+        )
+    }
+
+    /// The typed transaction data of a transaction with valid points, for tests.
+    pub(crate) fn data(&self) -> zp_tx::TransactionData<zp_tx::Authorized> {
+        self.decompress()
+            .expect("test transactions have valid points")
+            .into_data()
+    }
+
     /// Build a V1 transaction from transparent components. Used in tests.
     pub fn test_v1(
         inputs: Vec<transparent::Input>,
@@ -1562,7 +1704,7 @@ impl Transaction {
         )
         .expect("a transparent-only V7 transaction has no conflicting bundles");
 
-        Transaction(tx_data.freeze().expect("built from valid components"))
+        Self::from_data(tx_data)
     }
 
     fn build_transparent(
@@ -1573,43 +1715,31 @@ impl Transaction {
         inputs: Vec<transparent::Input>,
         outputs: Vec<transparent::Output>,
     ) -> Self {
-        let vin: Vec<_> = inputs.iter().map(compat::input_to_txin).collect();
-        let vout: Vec<_> = outputs.iter().map(compat::output_to_txout).collect();
-        let transparent_bundle = if vin.is_empty() && vout.is_empty() {
-            None
-        } else {
-            Some(zcash_transparent::bundle::Bundle::from_legacy_parts(
-                vin,
-                vout,
-                zcash_transparent::bundle::Authorized,
-            ))
-        };
         let tx_data = zp_tx::TransactionData::from_parts(
             version,
             branch_id,
             lock_time,
             expiry_height,
-            transparent_bundle,
+            Self::transparent_bundle_from(inputs, outputs),
             None,
             None,
             None,
         )
         .expect("not a v7 transaction");
-        Transaction(tx_data.freeze().expect("built from valid components"))
+        Self::from_data(tx_data)
     }
 
     /// Build a V5 transaction with an Orchard bundle, for tests.
     ///
     /// The bundle must have been constructed for [`orchard::bundle::BundleVersion::orchard_v2`]
     /// or [`orchard::bundle::BundleVersion::orchard_v3`], matching `network_upgrade`.
-    #[cfg(any(test, feature = "proptest-impl"))]
     pub fn test_v5_with_orchard(
         network_upgrade: crate::parameters::NetworkUpgrade,
         inputs: Vec<transparent::Input>,
         outputs: Vec<transparent::Output>,
         lock_time: LockTime,
         expiry_height: block::Height,
-        orchard_bundle: Option<::orchard::Bundle<::orchard::bundle::Authorized, ZatBalance>>,
+        orchard_bundle: Option<compat::OrchardBundle>,
     ) -> Self {
         let branch_id = network_upgrade
             .branch_id()
@@ -1628,7 +1758,7 @@ impl Transaction {
         )
         .expect("not a v7 transaction");
 
-        Transaction(tx_data.freeze().expect("built from valid components"))
+        Self::from_data(tx_data)
     }
 
     /// Build a V6 transaction with Orchard and Ironwood bundles, for tests.
@@ -1636,15 +1766,14 @@ impl Transaction {
     /// `orchard_bundle` must have been constructed for
     /// [`orchard::bundle::BundleVersion::orchard_v3`] and `ironwood_bundle` for
     /// [`orchard::bundle::BundleVersion::ironwood_v3`]; the two slots are not interchangeable.
-    #[cfg(any(test, feature = "proptest-impl"))]
     pub fn test_v6_with_bundles(
         network_upgrade: crate::parameters::NetworkUpgrade,
         inputs: Vec<transparent::Input>,
         outputs: Vec<transparent::Output>,
         lock_time: LockTime,
         expiry_height: block::Height,
-        orchard_bundle: Option<::orchard::Bundle<::orchard::bundle::Authorized, ZatBalance>>,
-        ironwood_bundle: Option<::orchard::Bundle<::orchard::bundle::Authorized, ZatBalance>>,
+        orchard_bundle: Option<compat::OrchardBundle>,
+        ironwood_bundle: Option<compat::OrchardBundle>,
     ) -> Self {
         let branch_id = network_upgrade
             .branch_id()
@@ -1661,12 +1790,11 @@ impl Transaction {
             ironwood_bundle,
         );
 
-        Transaction(tx_data.freeze().expect("built from valid components"))
+        Self::from_data(tx_data)
     }
 
     /// Converts Zebra transparent inputs and outputs into a librustzcash bundle,
     /// returning `None` if both are empty.
-    #[cfg(any(test, feature = "proptest-impl"))]
     fn transparent_bundle_from(
         inputs: Vec<transparent::Input>,
         outputs: Vec<transparent::Output>,
@@ -1692,90 +1820,83 @@ impl Transaction {
     /// serialized transaction always parses as absent. This keeps the v5 and v6 txid
     /// matching the one parsed from the serialized transaction.
     pub fn with_transparent_inputs(self, inputs: Vec<transparent::Input>) -> Self {
-        let vin: Vec<_> = inputs
-            .iter()
-            .map(crate::transaction::compat::input_to_txin)
-            .collect();
-        let (vout, pq_inputs, pq_outputs) = self
-            .0
-            .transparent_bundle()
-            .map(|b| {
-                (
-                    b.vout().to_vec(),
-                    b.pq_inputs().to_vec(),
-                    b.pq_outputs().to_vec(),
-                )
-            })
-            .unwrap_or_default();
-        let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
-            vin,
-            vout,
-            pq_inputs,
-            pq_outputs,
-            zcash_transparent::bundle::Authorized,
-        );
-        self.rebuild_with_transparent(
-            (!transparent_bundle.is_empty()).then_some(transparent_bundle),
-        )
+        let vin: Vec<_> = inputs.iter().map(compat::input_to_txin).collect();
+        self.rebuild(|parts| {
+            let (vout, pq_inputs, pq_outputs) = parts
+                .transparent
+                .take()
+                .map(|b| {
+                    (
+                        b.vout().to_vec(),
+                        b.pq_inputs().to_vec(),
+                        b.pq_outputs().to_vec(),
+                    )
+                })
+                .unwrap_or_default();
+            let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
+                vin,
+                vout,
+                pq_inputs,
+                pq_outputs,
+                zcash_transparent::bundle::Authorized,
+            );
+            parts.transparent = (!transparent_bundle.is_empty()).then_some(transparent_bundle);
+        })
     }
 
     /// Rebuild this transaction with new transparent outputs.
     ///
     /// Keeps the post-quantum inputs and outputs.
     pub fn with_transparent_outputs(self, outputs: Vec<transparent::Output>) -> Self {
-        let (vin, pq_inputs, pq_outputs) = self
-            .0
-            .transparent_bundle()
-            .map(|b| {
-                (
-                    b.vin().to_vec(),
-                    b.pq_inputs().to_vec(),
-                    b.pq_outputs().to_vec(),
-                )
-            })
-            .unwrap_or_default();
-        let vout: Vec<_> = outputs
-            .iter()
-            .map(crate::transaction::compat::output_to_txout)
-            .collect();
-        let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
-            vin,
-            vout,
-            pq_inputs,
-            pq_outputs,
-            zcash_transparent::bundle::Authorized,
-        );
-        self.rebuild_with_transparent(
-            (!transparent_bundle.is_empty()).then_some(transparent_bundle),
-        )
+        let vout: Vec<_> = outputs.iter().map(compat::output_to_txout).collect();
+        self.rebuild(|parts| {
+            let (vin, pq_inputs, pq_outputs) = parts
+                .transparent
+                .take()
+                .map(|b| {
+                    (
+                        b.vin().to_vec(),
+                        b.pq_inputs().to_vec(),
+                        b.pq_outputs().to_vec(),
+                    )
+                })
+                .unwrap_or_default();
+            let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
+                vin,
+                vout,
+                pq_inputs,
+                pq_outputs,
+                zcash_transparent::bundle::Authorized,
+            );
+            parts.transparent = (!transparent_bundle.is_empty()).then_some(transparent_bundle);
+        })
     }
 
-    fn rebuild_with_transparent(
-        self,
-        transparent_bundle: Option<compat::TransparentBundle>,
-    ) -> Self {
-        let data = &*self.0;
-        let tx_data = compat::rebuild_transaction_data(
-            data,
-            data.consensus_branch_id(),
-            data.expiry_height(),
-            transparent_bundle,
-            data.orchard_bundle().cloned(),
-        );
-        Transaction(tx_data.freeze().expect("rebuilt from valid transaction"))
+    /// Rebuild this transaction with some of its parts replaced (recomputes txid).
+    ///
+    /// - V7 keeps its stated value pool deltas ([`compat::rebuild_transaction_data`])
+    fn rebuild(&self, replace: impl FnOnce(&mut compat::TransactionParts)) -> Self {
+        let data = self.data();
+        let mut parts = compat::TransactionParts {
+            branch_id: data.consensus_branch_id(),
+            expiry_height: data.expiry_height(),
+            transparent: data.transparent_bundle().cloned(),
+            orchard: data.orchard_bundle().cloned(),
+        };
+        replace(&mut parts);
+
+        Self::from_data(compat::rebuild_transaction_data(
+            &data,
+            parts.branch_id,
+            parts.expiry_height,
+            parts.transparent,
+            parts.orchard,
+        ))
     }
 
     /// Rebuild this transaction with a different expiry height (recomputes txid).
     pub fn set_expiry_height(&mut self, height: block::Height) {
-        let data = &*self.0;
-        let new_data = compat::rebuild_transaction_data(
-            data,
-            data.consensus_branch_id(),
-            compat::height_to_block_height(height),
-            data.transparent_bundle().cloned(),
-            data.orchard_bundle().cloned(),
-        );
-        self.0 = new_data.freeze().expect("rebuilt from valid transaction");
+        *self = self.rebuild(|parts| parts.expiry_height = compat::height_to_block_height(height));
     }
 
     /// Rebuild this transaction with a different network upgrade / branch ID (recomputes txid).
@@ -1784,15 +1905,7 @@ impl Transaction {
             .branch_id()
             .and_then(|cbid| zcash_protocol::consensus::BranchId::try_from(cbid).ok())
             .expect("network upgrade must have a valid branch ID");
-        let data = &*self.0;
-        let new_data = compat::rebuild_transaction_data(
-            data,
-            branch_id,
-            data.expiry_height(),
-            data.transparent_bundle().cloned(),
-            data.orchard_bundle().cloned(),
-        );
-        self.0 = new_data.freeze().expect("rebuilt from valid transaction");
+        *self = self.rebuild(|parts| parts.branch_id = branch_id);
     }
 
     /// Replace all transparent outputs (recomputes txid).
@@ -1805,20 +1918,8 @@ impl Transaction {
     /// Test helper for synthesizing transactions with malformed orchard data
     /// (e.g. duplicated actions) that would otherwise be unreachable through
     /// normal construction paths.
-    #[cfg(any(test, feature = "proptest-impl"))]
-    pub fn with_orchard_bundle(
-        self,
-        bundle: Option<::orchard::Bundle<::orchard::bundle::Authorized, ZatBalance>>,
-    ) -> Self {
-        let data = &*self.0;
-        let tx_data = compat::rebuild_transaction_data(
-            data,
-            data.consensus_branch_id(),
-            data.expiry_height(),
-            data.transparent_bundle().cloned(),
-            bundle,
-        );
-        Transaction(tx_data.freeze().expect("rebuilt from valid transaction"))
+    pub fn with_orchard_bundle(self, bundle: Option<compat::OrchardBundle>) -> Self {
+        self.rebuild(|parts| parts.orchard = bundle)
     }
 
     /// Build a V4 transaction with optional JoinSplit data via byte-level serialization.

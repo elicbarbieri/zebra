@@ -1787,6 +1787,12 @@ where
 
         let transaction_hash = raw_transaction.hash();
 
+        // Parsing defers the point rules, so a transaction that breaks them is rejected here,
+        // with the code of a transaction that doesn't parse.
+        raw_transaction
+            .decompress()
+            .map_error(server::error::LegacyCode::Deserialization)?;
+
         // send transaction to the rpc queue, ignore any error.
         let raw_transaction = Arc::new(raw_transaction);
         let unmined_transaction = UnminedTx::from(raw_transaction.clone());

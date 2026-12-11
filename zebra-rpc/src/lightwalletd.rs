@@ -57,21 +57,18 @@ pub(crate) fn has_nullifiers(tx: &Transaction) -> bool {
 /// Ironwood reuses the Orchard action encoding, so the same conversion serves both pools.
 /// If `nullifiers_only` is true, only the nullifier is included.
 fn compact_action(
-    action: &::orchard::Action<
-        <::orchard::bundle::Authorized as ::orchard::bundle::Authorization>::SpendAuth,
-    >,
+    action: &zcash_primitives::transaction::bytes::OrchardActionBytes,
     nullifiers_only: bool,
 ) -> CompactOrchardAction {
     let mut compact_action = CompactOrchardAction {
-        nullifier: action.nullifier().to_bytes().to_vec(),
+        nullifier: action.nullifier().to_vec(),
         ..Default::default()
     };
 
     if !nullifiers_only {
-        compact_action.cmx = action.cmx().to_bytes().to_vec();
-        compact_action.ephemeral_key = action.encrypted_note().epk_bytes.to_vec();
-        compact_action.ciphertext =
-            action.encrypted_note().enc_ciphertext.0[..COMPACT_CIPHERTEXT_SIZE].to_vec();
+        compact_action.cmx = action.cmx().to_vec();
+        compact_action.ephemeral_key = action.ephemeral_key().to_vec();
+        compact_action.ciphertext = action.enc_ciphertext()[..COMPACT_CIPHERTEXT_SIZE].to_vec();
     }
 
     compact_action
@@ -153,9 +150,9 @@ impl CompactTx {
         } else {
             tx.sapling_outputs()
                 .map(|output| CompactSaplingOutput {
-                    cmu: output.cmu().to_bytes().to_vec(),
-                    ephemeral_key: output.ephemeral_key().0.to_vec(),
-                    ciphertext: output.enc_ciphertext()[..COMPACT_CIPHERTEXT_SIZE].to_vec(),
+                    cmu: output.cmu.to_vec(),
+                    ephemeral_key: output.ephemeral_key.to_vec(),
+                    ciphertext: output.enc_ciphertext[..COMPACT_CIPHERTEXT_SIZE].to_vec(),
                 })
                 .collect()
         };

@@ -274,7 +274,7 @@ impl V7Coinbase {
             Default::default(),
         )?;
 
-        Ok(Transaction(data.freeze()?))
+        Ok(Transaction::from_decompressed(&data.freeze()?)?)
     }
 }
 
@@ -344,7 +344,7 @@ impl Transaction {
             )
             .map_err(|error| format!("{error:?}"))?;
 
-        Ok(Self(build_result.transaction().clone()))
+        Ok(Self::from_decompressed(build_result.transaction())?)
     }
 
     /// Returns the smallest V7 coinbase transaction ([ZIP 248]) that follows the V7 rules which
@@ -384,7 +384,7 @@ impl Transaction {
         data.check_v7_consensus_rules()
             .map_err(|error| format!("{error:?}"))?;
 
-        Ok(Self(data.freeze()?))
+        Ok(Self::from_decompressed(&data.freeze()?)?)
     }
 
     /// Returns a V7 coinbase transaction ([ZIP 248]) for a block at `height` on `network`, whose
@@ -432,7 +432,7 @@ impl Transaction {
             Default::default(),
         )?;
 
-        Ok(Self(data.freeze()?))
+        Ok(Self::from_decompressed(&data.freeze()?)?)
     }
 
     /// Builds and signs a transparent-only transaction that spends `inputs`, which must all be
@@ -658,7 +658,7 @@ impl Transaction {
         )?
         .freeze()?;
 
-        Ok(Self(signed_tx))
+        Ok(Self::from_decompressed(&signed_tx)?)
     }
 }
 
