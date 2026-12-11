@@ -178,7 +178,10 @@ required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 # List of URLs for allowed Git repositories.
-allow-git = []
+# Remove this exception with the librustzcash patch once `CompressedTransaction` is released.
+allow-git = [
+    "https://github.com/elicbarbieri/librustzcash.git",
+]
 
 [sources.allow-org]
 github = [
