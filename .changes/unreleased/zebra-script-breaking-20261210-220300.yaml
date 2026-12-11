@@ -1,0 +1,4 @@
+project: zebra-script
+kind: breaking
+body: Added `CachedFfiTransaction::from_decompressed`, which takes a transaction that the caller already decompressed. `CachedFfiTransaction::new` and `new_legacy` fail with `Error::TxInvalid` for a transaction with an invalid point encoding.
+time: 2026-12-10T22:03:00.000000000Z

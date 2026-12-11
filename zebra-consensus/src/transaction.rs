@@ -300,8 +300,10 @@ where
             // that it takes from the mempool, and skips the rest of this verifier for it, so a
             // rule that depends on the block's height or time must be checked in
             // `check_block_context_rules`.
+            let decompressed = decompress(tx.as_ref())?;
             check_block_context_rules(
                 tx.as_ref(),
+                Some(&decompressed),
                 &BlockContext {
                     height,
                     time,
@@ -330,8 +332,9 @@ where
             check::transparent_delta_matches_spent_coins(tx.as_ref(), &spent_utxos)?;
 
             let cached_ffi_transaction = Arc::new(
-                CachedFfiTransaction::new(
+                CachedFfiTransaction::from_decompressed(
                     tx.clone(),
+                    decompressed,
                     Arc::new(spent_outputs),
                     Arc::new(pq_spent_outputs),
                     nu,)
@@ -541,7 +544,8 @@ where
             }
 
             // Do quick checks first
-            check_common_consensus_rules(tx.as_ref(), height, nu, &network)?;
+            let decompressed = decompress(tx.as_ref())?;
+            check_common_consensus_rules(tx.as_ref(), Some(&decompressed), height, nu, &network)?;
 
             tracing::trace!(?tx_id, "passed quick checks");
 
@@ -601,8 +605,9 @@ where
             transaction::zip317::mempool_checks(unpaid_actions, miner_fee, unmined_tx.size)?;
 
             let cached_ffi_transaction = Arc::new(
-                CachedFfiTransaction::new(
+                CachedFfiTransaction::from_decompressed(
                     tx.clone(),
+                    decompressed,
                     Arc::new(spent_outputs),
                     Arc::new(pq_spent_outputs),
                     nu,)
@@ -918,6 +923,14 @@ pub(crate) fn unmined_id(tx: &Transaction, hash: transaction::Hash) -> UnminedTx
     }
 }
 
+/// Converts `tx` to its typed form, checking the point rules that parsing defers.
+fn decompress(
+    tx: &Transaction,
+) -> Result<zcash_primitives::transaction::Transaction, TransactionError> {
+    tx.decompress()
+        .map_err(|error| TransactionError::InvalidPointEncoding(error.to_string()))
+}
+
 /// A block that a transaction is verified in.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BlockContext {
@@ -949,10 +962,17 @@ pub(crate) struct BlockContext {
 /// generates.
 pub(crate) fn check_block_context_rules(
     tx: &Transaction,
+    decompressed: Option<&zcash_primitives::transaction::Transaction>,
     block: &BlockContext,
     network: &Network,
 ) -> Result<(), TransactionError> {
-    check_common_consensus_rules(tx, block.height, block.network_upgrade, network)?;
+    check_common_consensus_rules(
+        tx,
+        decompressed,
+        block.height,
+        block.network_upgrade,
+        network,
+    )?;
     // Block transactions are checked against the block's own time directly.
     check::lock_time_has_passed(tx, block.height, block.time)?;
     // `dispatch_version_verification()` repeats this check for the transactions it verifies,
@@ -989,13 +1009,17 @@ pub(crate) fn check_block_context_rules(
 ///
 /// The `is_coinbase` branches are unreachable from mempool verification, which rejects
 /// coinbase transactions before calling this.
+///
+/// `decompressed` is the typed form of `tx`, which only the V7 rules read. A caller that has
+/// none passes `None`, and a V7 transaction is then decompressed here.
 fn check_common_consensus_rules(
     tx: &Transaction,
+    decompressed: Option<&zcash_primitives::transaction::Transaction>,
     height: block::Height,
     network_upgrade: NetworkUpgrade,
     network: &Network,
 ) -> Result<(), TransactionError> {
-    check_structure_and_network_rules(tx, height, network_upgrade, network)?;
+    check_structure_and_network_rules(tx, decompressed, height, network_upgrade, network)?;
 
     if tx.is_coinbase() {
         check::coinbase_tx_no_prevout_joinsplit_spend(tx)?;
@@ -1020,6 +1044,7 @@ fn check_common_consensus_rules(
 /// Performs basic structural validation and the shielded pool rules of network upgrades.
 fn check_structure_and_network_rules(
     tx: &Transaction,
+    decompressed: Option<&zcash_primitives::transaction::Transaction>,
     height: block::Height,
     network_upgrade: NetworkUpgrade,
     network: &Network,
@@ -1064,12 +1089,22 @@ fn check_structure_and_network_rules(
     // `check::transparent_delta_matches_spent_coins` checks the transparent value pool delta
     // against the spent coins, which the library leaves to the caller.
     if tx.tx_version() == TxVersion::V7 {
-        tx.check_v7_consensus_rules().map_err(|error| match error {
-            zcash_primitives::transaction::V7ConsensusError::Zip233DeltaPositive { .. } => {
-                TransactionError::V7NsmAddsValue
+        let owned;
+        let decompressed = match decompressed {
+            Some(decompressed) => decompressed,
+            None => {
+                owned = decompress(tx)?;
+                &owned
             }
-            other => TransactionError::V7ConsensusRule(other.to_string()),
-        })?;
+        };
+        decompressed
+            .check_v7_consensus_rules()
+            .map_err(|error| match error {
+                zcash_primitives::transaction::V7ConsensusError::Zip233DeltaPositive { .. } => {
+                    TransactionError::V7NsmAddsValue
+                }
+                other => TransactionError::V7ConsensusRule(other.to_string()),
+            })?;
     }
 
     // Soft fork: temporarily require transactions to not contain Orchard actions.
@@ -1274,9 +1309,12 @@ fn verify_v4_transaction(
         .sighasher()
         .sighash(HashType::ALL, None);
 
+    let sprout_checks =
+        verify_sprout_shielded_data(cached_ffi_transaction.sighasher().sprout_bundle(), &sighash)?;
+
     Ok(
         verify_transparent_inputs_and_outputs(tx, script_verifier, cached_ffi_transaction)?
-            .and(verify_sprout_shielded_data(tx, &sighash)?)
+            .and(sprout_checks)
             .and(verify_sapling_bundle(sapling_bundle, &sighash, tx_id)),
     )
 }
@@ -1604,9 +1642,8 @@ fn verify_transparent_inputs_and_outputs(
         Ok(AsyncChecks::new())
     } else {
         // feed all of the inputs to the script verifier
-        let (legacy_count, pq_count) = tx.transparent_bundle().map_or((0, 0), |bundle| {
-            (bundle.vin().len(), bundle.pq_inputs().len())
-        });
+        let legacy_count = tx.transparent_inputs().len();
+        let pq_count = tx.pq_transparent_inputs().len();
 
         let legacy_inputs =
             (0..legacy_count).map(|input_index| (script::InputKind::Legacy, input_index));
@@ -1631,12 +1668,12 @@ fn verify_transparent_inputs_and_outputs(
 
 /// Verifies a transaction's Sprout shielded join split data.
 fn verify_sprout_shielded_data(
-    tx: &Transaction,
+    sprout_bundle: Option<&zcash_primitives::transaction::components::sprout::Bundle>,
     shielded_sighash: &SigHash,
 ) -> Result<AsyncChecks, TransactionError> {
     let mut checks = AsyncChecks::new();
 
-    if let Some(sprout_bundle) = tx.sprout_bundle() {
+    if let Some(sprout_bundle) = sprout_bundle {
         for joinsplit in &sprout_bundle.joinsplits {
             // # Consensus
             //

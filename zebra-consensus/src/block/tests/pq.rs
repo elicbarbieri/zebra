@@ -313,7 +313,13 @@ fn v7_coinbase_can_pay_a_pq_output_from_the_first_nu8_block() {
     assert!(coinbase.is_coinbase());
     assert_eq!(coinbase.pq_outputs(), vec![pq_coin(1)]);
 
-    assert_eq!(coinbase.check_v7_consensus_rules(), Ok(()));
+    assert_eq!(
+        coinbase
+            .decompress()
+            .expect("valid points")
+            .check_v7_consensus_rules(),
+        Ok(())
+    );
     assert_eq!(
         crate::transaction::check::transparent_delta_matches_spent_coins(
             &coinbase,

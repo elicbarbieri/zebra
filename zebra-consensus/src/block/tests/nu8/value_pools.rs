@@ -97,6 +97,7 @@ impl Wallet {
     /// Adds the outputs of `transaction` to the trees, and the ones of the test's keys to the
     /// notes and outputs that can be spent.
     fn scan(&mut self, transaction: &Transaction) {
+        let transaction = &transaction.decompress().unwrap();
         let ivk = Self::sapling_key()
             .to_diversifiable_full_viewing_key()
             .fvk()
@@ -144,7 +145,8 @@ impl Wallet {
             .flat_map(|bundle| bundle.vout().iter().enumerate())
         {
             if *output.script_pubkey() == script {
-                let outpoint = OutPoint::new(transaction.hash().0, index.try_into().unwrap());
+                let outpoint =
+                    OutPoint::new(*transaction.txid().as_ref(), index.try_into().unwrap());
                 self.outputs.push((outpoint, output.clone()));
             }
         }

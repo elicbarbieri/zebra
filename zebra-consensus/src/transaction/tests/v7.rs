@@ -168,7 +168,10 @@ impl V7Parts {
         let transaction: Arc<Transaction> = bytes
             .zcash_deserialize_into()
             .expect("Zebra reads a transaction in the V7 format");
-        let library_verdict = transaction.check_v7_consensus_rules();
+        let library_verdict = transaction
+            .decompress()
+            .expect("the transaction has valid points")
+            .check_v7_consensus_rules();
 
         (transaction, library_verdict)
     }
@@ -236,6 +239,7 @@ fn sapling_bundle(balance: i64) -> Option<SaplingBundle> {
     let fixture = v5_transactions(Network::Mainnet.block_iter())
         .find(|tx| tx.sapling_outputs().next().is_some())
         .expect("Mainnet fixtures contain a V5 Sapling output");
+    let fixture = fixture.decompress().expect("a mined transaction");
     let bundle = fixture.sapling_bundle()?;
 
     sapling_crypto::Bundle::from_parts(
@@ -496,7 +500,7 @@ fn v7_is_a_valid_version_from_nu8() {
             network_upgrade: NetworkUpgrade::current(&network, height),
         };
         assert_eq!(
-            check_block_context_rules(&transaction, &block, &network),
+            check_block_context_rules(&transaction, None, &block, &network),
             expected,
             "{height:?}"
         );
@@ -926,8 +930,8 @@ async fn v7_transparent_delta_must_match_the_spent_values() {
     assert_eq!(transaction.version(), 7);
     assert_ne!(
         transaction
-            .value_pool_deltas()
-            .value_delta(BundleType::TRANSPARENT),
+            .v7_value_pool_deltas()
+            .and_then(|deltas| deltas.value_delta(BundleType::TRANSPARENT)),
         None,
         "the transaction states the fee that it takes from the transparent pool"
     );
@@ -1417,7 +1421,10 @@ async fn v7_zip233_nsm_removal_rules_and_activation() {
         -(REMOVAL as i64)
     );
     assert_eq!(
-        with_change.value_pool_deltas().fee().map(u64::from),
+        with_change
+            .v7_value_pool_deltas()
+            .and_then(|deltas| deltas.fee())
+            .map(u64::from),
         Some(FEE)
     );
     let known = utxos(&with_change, SPENT_VALUE, &lock_script);
@@ -1520,12 +1527,12 @@ fn zip248_burn_vectors_pass_the_shared_rules_from_nu8() {
         assert!(!tx.zip233_amount().is_zero(), "{name}");
 
         assert_eq!(
-            check_common_consensus_rules(&tx, NU8_HEIGHT, NetworkUpgrade::Nu8, &network),
+            check_common_consensus_rules(&tx, None, NU8_HEIGHT, NetworkUpgrade::Nu8, &network),
             Ok(()),
             "{name}"
         );
         assert_eq!(
-            check_common_consensus_rules(&tx, NU7_HEIGHT, NetworkUpgrade::Nu7, &network),
+            check_common_consensus_rules(&tx, None, NU7_HEIGHT, NetworkUpgrade::Nu7, &network),
             Err(TransactionError::WrongConsensusBranchId),
             "{name}"
         );

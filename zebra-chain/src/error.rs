@@ -68,6 +68,11 @@ pub enum Error {
     /// Zebra's type could not be converted to its librustzcash equivalent.
     #[error("Zebra's type could not be converted to its librustzcash equivalent: {0}")]
     Conversion(String),
+
+    /// The transaction can't be converted to its typed form: it breaks a curve point rule,
+    /// which is checked by `Transaction::decompress` rather than by parsing.
+    #[error("invalid point encoding: {0}")]
+    InvalidPointEncoding(Arc<io::Error>),
 }
 
 /// Allow converting `io::Error` to `Error`; we need this since we
@@ -96,6 +101,9 @@ impl PartialEq for Error {
             Error::MissingNetworkUpgrade => matches!(other, Error::MissingNetworkUpgrade),
             Error::Amount(e) => matches!(other, Error::Amount(o) if e == o),
             Error::Conversion(e) => matches!(other, Error::Conversion(o) if e == o),
+            Error::InvalidPointEncoding(e) => {
+                matches!(other, Error::InvalidPointEncoding(o) if e.to_string() == o.to_string())
+            }
         }
     }
 }

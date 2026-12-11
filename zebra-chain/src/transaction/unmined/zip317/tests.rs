@@ -243,7 +243,11 @@ fn zip317_v7_legacy_inputs_count_sighash_info_with_revision_3_input_size() {
         3
     );
     let no_transparent_bundle = v7_legacy_transaction(0, 0, LockTime::unlocked());
-    assert!(no_transparent_bundle.transparent_bundle().is_none());
+    assert!(no_transparent_bundle
+        .decompress()
+        .expect("the test transaction has no shielded data")
+        .transparent_bundle()
+        .is_none());
     assert_eq!(conventional_actions(&no_transparent_bundle), GRACE_ACTIONS);
 }
 

@@ -84,7 +84,8 @@ where
 
         // Iterate the bundle exactly the way `verify_v4_transaction` does, so these tests
         // exercise the same code path that verifies blocks.
-        if let Some(sprout_bundle) = tx.sprout_bundle() {
+        let sprout_bundle = tx.sprout_bundle().map(|bundle| bundle.to_bundle().unwrap());
+        if let Some(sprout_bundle) = sprout_bundle {
             for joinsplit in &sprout_bundle.joinsplits {
                 let joinsplit_rsp = verifier.ready().await?.call(
                     joinsplit_to_item(joinsplit, &sprout_bundle.joinsplit_pubkey)
@@ -250,7 +251,8 @@ where
             continue;
         }
 
-        if let Some(sprout_bundle) = tx.sprout_bundle() {
+        let sprout_bundle = tx.sprout_bundle().map(|bundle| bundle.to_bundle().unwrap());
+        if let Some(sprout_bundle) = sprout_bundle {
             for joinsplit in &sprout_bundle.joinsplits {
                 // Use an arbitrary public key which is not the correct one,
                 // which will make the verification fail.

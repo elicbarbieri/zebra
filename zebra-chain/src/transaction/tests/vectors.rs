@@ -1068,6 +1068,7 @@ fn v7_sighashes_match_zcash_primitives() {
         let tx: Transaction = bytes
             .zcash_deserialize_into()
             .expect("the V7 test transactions are valid");
+        let data = tx.data();
         let ironwood_actions =
             |bundle: Option<&::orchard::Bundle<_, _>>| bundle.map(|bundle| bundle.actions().len());
 
@@ -1091,7 +1092,7 @@ fn v7_sighashes_match_zcash_primitives() {
         assert_eq!(precomputed.txid(), Some(tx.hash()));
         assert_eq!(
             ironwood_actions(precomputed.ironwood_bundle().as_ref()),
-            ironwood_actions(tx.ironwood_bundle()),
+            ironwood_actions(data.ironwood_bundle()),
         );
         assert!(matches!(
             sighash_inner(&precomputed, SighashType::ALL, None),
@@ -1105,7 +1106,6 @@ fn v7_sighashes_match_zcash_primitives() {
                 Arc::new(Vec::new()),
             )
             .expect("the transaction has the NU8 branch ID and an output for each input");
-        let data = tx.inner().clone().into_data();
         let spent_outputs = data
             .transparent_bundle()
             .map(|bundle| bundle.vin())
@@ -1147,7 +1147,7 @@ fn v7_sighashes_match_zcash_primitives() {
         assert_eq!(
             sapling,
             tx.sapling_bundle().map(|bundle| (
-                (0..bundle.shielded_spends().len())
+                (0..bundle.spend_count())
                     .map(|index| expected(V7SignatureContext::SaplingSpend { index }))
                     .collect(),
                 expected(V7SignatureContext::SaplingBinding),
@@ -1298,6 +1298,7 @@ fn every_signer_commits_to_each_spent_pq_coin() {
                 .expect("not the null outpoint")
         })
         .collect();
+    let v5: Vec<_> = v5.iter().map(Transaction::data).collect();
     let legacy = v5
         .iter()
         .filter_map(|tx| tx.transparent_bundle())
@@ -1362,8 +1363,7 @@ fn every_signer_commits_to_each_spent_pq_coin() {
     // Each input, each Sapling spend, each action, and each binding signature has a sighash.
     let positions = tx.inputs().len()
         + coins.len()
-        + tx.sapling_bundle()
-            .map_or(0, |bundle| bundle.shielded_spends().len())
+        + tx.sapling_spends_count()
         + tx.orchard_bundle()
             .map_or(0, |bundle| bundle.actions().len())
         + tx.ironwood_bundle()
@@ -1415,6 +1415,7 @@ fn v7_sighash_positions_fit_in_two_bytes() {
             LockTime::unlocked(),
             Height(0),
         )
+        .data()
         .transparent_bundle()
         .cloned()
     };
@@ -1448,7 +1449,7 @@ fn v7_sighash_positions_fit_in_two_bytes() {
                     .zcash_deserialize_into::<Transaction>()
                     .expect("the ZIP 244 test transactions are valid")
             })
-            .find_map(|tx| tx.sapling_bundle().cloned())
+            .find_map(|tx| tx.data().sapling_bundle().cloned())
             .filter(|bundle| !bundle.shielded_spends().is_empty())
             .expect("a ZIP 244 test transaction has a Sapling spend");
         sapling_crypto::Bundle::from_parts(
@@ -1567,7 +1568,7 @@ fn orchard_proof_size_is_canonical() {
             // Padding the proof with trailing data must break canonicity. The bundle is owned by
             // `zcash_primitives` and cannot be mutated in place, so this checks the same property
             // against the expected size directly.
-            let proof_len = bundle.authorization().proof().as_ref().len();
+            let proof_len = bundle.proof().len();
             assert_ne!(
                 proof_len + 1,
                 crate::orchard::shielded_data::expected_proof_size(bundle.actions().len()),
@@ -1682,7 +1683,7 @@ fn binding_signatures() {
                 .transactions
             {
                 // Compute bvk and verify binding sig if there's sapling data.
-                if let Some(bundle) = tx.inner().sapling_bundle() {
+                if let Some(bundle) = tx.data().sapling_bundle() {
                     let version = tx.version();
 
                     // V5+ sighashes include transparent output amounts, so skip txs with
@@ -2028,11 +2029,24 @@ fn orchard_rk_identity_point() {
         "the computed offset must point at the first action's rk",
     );
 
-    // Set rk to the identity point encoding. Deserialization must reject it, rather than
-    // accepting it and later panicking when the coordinate is extracted.
+    // Set rk to the identity point encoding. Parsing does no curve arithmetic, so the point
+    // rules reject it at decompression, rather than accepting it and later panicking when the
+    // coordinate is extracted.
     tx_bytes[V5_FIRST_ACTION_RK_OFFSET..V5_FIRST_ACTION_RK_OFFSET + 32].fill(0);
 
-    Transaction::zcash_deserialize(&tx_bytes[..]).expect_err("rk = identity should fail");
+    let tx = Transaction::zcash_deserialize(&tx_bytes[..]).expect("parsing defers point rules");
+    assert!(matches!(
+        tx.decompress(),
+        Err(crate::Error::InvalidPointEncoding(_))
+    ));
+    assert!(matches!(
+        tx.sighasher(
+            NetworkUpgrade::Nu5,
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new())
+        ),
+        Err(crate::Error::InvalidPointEncoding(_))
+    ));
 }
 
 /// Reproduction for GHSA-rgwx-8r98-p34c:
@@ -2356,7 +2370,7 @@ fn with_transparent_inputs_drops_empty_bundle() {
     )
     .with_transparent_inputs(Vec::new());
 
-    assert!(transaction.transparent_bundle().is_none());
+    assert!(transaction.data().transparent_bundle().is_none());
 
     let deserialized_transaction: Transaction = transaction
         .zcash_serialize_to_vec()
@@ -2570,4 +2584,253 @@ fn sighasher_checks_the_previous_output_count() {
     coinbase
         .sighasher(NetworkUpgrade::Nu5, outputs(0), Arc::new(Vec::new()))
         .expect("a coinbase input has no previous output");
+}
+
+/// The byte views of a parsed transaction show what its typed `zcash_primitives` form holds:
+/// IDs, transparent data, and every Sapling, Orchard and Ironwood field, for mined V1-V5
+/// transactions and for V7 ones. Compressing the typed form gives the transaction back.
+#[test]
+fn byte_views_match_the_decompressed_transaction() {
+    let _init_guard = zebra_test::init();
+
+    type OrchardFields = (
+        Vec<[u8; 32]>,
+        Vec<Vec<u8>>,
+        Vec<[u8; 64]>,
+        Option<u8>,
+        i64,
+        [u8; 32],
+    );
+    let typed_orchard = |bundle: Option<&compat::OrchardBundle>| -> Option<OrchardFields> {
+        let bundle = bundle?;
+        Some((
+            bundle
+                .actions()
+                .iter()
+                .flat_map(|action| {
+                    [
+                        action.cv_net().to_bytes(),
+                        action.nullifier().to_bytes(),
+                        action.rk().into(),
+                        action.cmx().to_bytes(),
+                        action.encrypted_note().epk_bytes,
+                    ]
+                })
+                .collect(),
+            bundle
+                .actions()
+                .iter()
+                .flat_map(|action| {
+                    [
+                        action.encrypted_note().enc_ciphertext.0.to_vec(),
+                        action.encrypted_note().out_ciphertext.to_vec(),
+                        bundle.authorization().proof().as_ref().to_vec(),
+                    ]
+                })
+                .collect(),
+            bundle
+                .actions()
+                .iter()
+                .map(|action| action.authorization().into())
+                .chain([bundle.authorization().binding_signature().into()])
+                .collect(),
+            bundle.flags().to_byte(bundle.bundle_version()),
+            i64::from(*bundle.value_balance()),
+            bundle.anchor().to_bytes(),
+        ))
+    };
+    let viewed_orchard = |bundle: Option<OrchardBundle<'_>>| -> Option<OrchardFields> {
+        let bundle = bundle?;
+        Some((
+            bundle
+                .actions()
+                .iter()
+                .flat_map(|action| {
+                    [
+                        *action.cv(),
+                        *action.nullifier(),
+                        *action.rk(),
+                        *action.cmx(),
+                        *action.ephemeral_key(),
+                    ]
+                })
+                .collect(),
+            bundle
+                .actions()
+                .iter()
+                .flat_map(|action| {
+                    [
+                        action.enc_ciphertext().to_vec(),
+                        action.out_ciphertext().to_vec(),
+                        bundle.proof().to_vec(),
+                    ]
+                })
+                .collect(),
+            bundle
+                .spend_auth_sigs()
+                .copied()
+                .chain([*bundle.binding_sig()])
+                .collect(),
+            bundle.flags().to_byte(bundle.bundle_version()),
+            bundle.value_balance().zatoshis(),
+            *bundle.anchor(),
+        ))
+    };
+
+    let mined = test_networks::public()
+        .into_iter()
+        .flat_map(|network| arbitrary::test_transactions(&network).collect::<Vec<_>>())
+        .map(|(_, tx)| (*tx).clone());
+    let v7 = crate::block::tests::vectors::v7_transactions()
+        .into_iter()
+        .map(|bytes| bytes.zcash_deserialize_into::<Transaction>().unwrap());
+    // The number of transactions with Sprout, Sapling, Orchard and Ironwood data.
+    let mut pools = [0; 4];
+
+    for tx in mined.chain(v7) {
+        let typed = tx.decompress().expect("the test transactions are valid");
+        let name = tx.hash();
+
+        assert_eq!(
+            Transaction::from_decompressed(&typed).map_err(|error| error.to_string()),
+            Ok(tx.clone()),
+            "{name}"
+        );
+        assert_eq!(tx.hash().0, *typed.txid().as_ref(), "{name}");
+
+        let transparent = typed.transparent_bundle();
+        assert_eq!(
+            (
+                tx.transparent_inputs()
+                    .map(|input| (
+                        *input.prevout.hash().as_ref(),
+                        input.prevout.index(),
+                        input.script_sig.to_vec(),
+                        input.sequence
+                    ))
+                    .collect::<Vec<_>>(),
+                tx.outputs()
+                    .iter()
+                    .map(|output| (
+                        u64::from(output.value),
+                        output.lock_script.as_raw_bytes().to_vec()
+                    ))
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                transparent
+                    .iter()
+                    .flat_map(|bundle| bundle.vin())
+                    .map(|input| (
+                        *input.prevout().hash(),
+                        input.prevout().n(),
+                        input.script_sig().0 .0.clone(),
+                        input.sequence()
+                    ))
+                    .collect(),
+                transparent
+                    .iter()
+                    .flat_map(|bundle| bundle.vout())
+                    .map(|output| (
+                        u64::from(output.value()),
+                        output.script_pubkey().0 .0.clone()
+                    ))
+                    .collect(),
+            ),
+            "{name}"
+        );
+
+        let sapling = typed.sapling_bundle();
+        assert_eq!(
+            tx.sapling_bundle().map(|bundle| (
+                bundle
+                    .spends()
+                    .map(|spend| (
+                        [*spend.cv, *spend.anchor, *spend.nullifier, *spend.rk],
+                        *spend.zkproof,
+                        *spend.spend_auth_sig
+                    ))
+                    .collect::<Vec<_>>(),
+                bundle
+                    .outputs()
+                    .map(|output| (
+                        [*output.cv, *output.cmu, *output.ephemeral_key],
+                        output.enc_ciphertext.to_vec(),
+                        *output.out_ciphertext,
+                        *output.zkproof
+                    ))
+                    .collect::<Vec<_>>(),
+                bundle.value_balance().zatoshis(),
+                *bundle.binding_sig(),
+            )),
+            sapling.map(|bundle| (
+                bundle
+                    .shielded_spends()
+                    .iter()
+                    .map(|spend| (
+                        [
+                            spend.cv().to_bytes(),
+                            spend.anchor().to_bytes(),
+                            spend.nullifier().0,
+                            (*spend.rk()).into()
+                        ],
+                        *spend.zkproof(),
+                        (*spend.spend_auth_sig()).into()
+                    ))
+                    .collect(),
+                bundle
+                    .shielded_outputs()
+                    .iter()
+                    .map(|output| (
+                        [
+                            output.cv().to_bytes(),
+                            output.cmu().to_bytes(),
+                            output.ephemeral_key().0
+                        ],
+                        output.enc_ciphertext().to_vec(),
+                        *output.out_ciphertext(),
+                        *output.zkproof()
+                    ))
+                    .collect(),
+                i64::from(*bundle.value_balance()),
+                bundle.authorization().binding_sig.into(),
+            )),
+            "{name}"
+        );
+
+        assert_eq!(
+            (
+                viewed_orchard(tx.orchard_bundle()),
+                viewed_orchard(tx.ironwood_bundle())
+            ),
+            (
+                typed_orchard(typed.orchard_bundle()),
+                typed_orchard(typed.ironwood_bundle())
+            ),
+            "{name}"
+        );
+
+        assert_eq!(
+            tx.sprout_bundle().map(|bundle| bundle.joinsplits().len()),
+            typed.sprout_bundle().map(|bundle| bundle.joinsplits.len()),
+            "{name}"
+        );
+
+        for (pool, present) in [
+            tx.sprout_bundle().is_some(),
+            tx.sapling_bundle().is_some(),
+            tx.orchard_bundle().is_some(),
+            tx.ironwood_bundle().is_some(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pools[pool] += usize::from(present);
+        }
+    }
+
+    assert!(
+        pools.iter().all(|count| *count > 0),
+        "the test transactions cover every shielded pool: {pools:?}"
+    );
 }

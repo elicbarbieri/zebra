@@ -984,7 +984,8 @@ async fn nu7_block_rules_at_activation() -> Result<()> {
     fn orchard_actions(actions: usize, seed: u64) -> Transaction {
         let one =
             insert_fake_orchard_shielded_data(fake_v6_transaction(NetworkUpgrade::Nu7, None, None));
-        let bundle = one.orchard_bundle().expect("inserted above");
+        let typed = one.decompress().expect("built from typed data");
+        let bundle = typed.orchard_bundle().expect("inserted above");
         let bundle = fake_orchard_bundle(
             *bundle.flags(),
             *bundle.value_balance(),

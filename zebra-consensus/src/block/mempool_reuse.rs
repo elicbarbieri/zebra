@@ -208,7 +208,8 @@ pub(super) fn check_candidate(
         return Ok(false);
     }
     // Cached proofs and scripts do not establish expiry or block lock time.
-    tx::check_block_context_rules(transaction, &rules.block, &rules.network)?;
+    // No typed form here: the mempool checked the point rules of the same authorizing data.
+    tx::check_block_context_rules(transaction, None, &rules.block, &rules.network)?;
     Ok(true)
 }
 
